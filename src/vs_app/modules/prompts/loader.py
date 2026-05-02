@@ -15,7 +15,7 @@ import yaml
 
 from vs_app.shared.constants import PROMPT_YAML_DIR
 # Re-exported for backward compatibility — canonical home is .schemas
-from .schemas import SelectedValueStream, SelectionResult  # noqa: F401
+from .schemas import BucketedValueStreamSelectionResult, SelectedValueStream, SelectionResult  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +141,44 @@ def build_historical_gap_selection_prompt(
     )
 
 
+def build_primary_related_selection_system_prompt() -> str:
+    payload = _load_required_prompt_yaml("primary_related_selection", ["system"])
+    return str(payload["system"]).strip()
+
+
+def build_primary_related_selection_prompt(
+    *,
+    query_for_prompt: str,
+    candidate_blocks: str,
+) -> str:
+    payload = _load_required_prompt_yaml("primary_related_selection", ["user"])
+    return render_prompt(
+        str(payload["user"]),
+        query_for_prompt=query_for_prompt,
+        candidate_blocks=candidate_blocks,
+    )
+
+
+def build_historical_pattern_adjudication_system_prompt() -> str:
+    payload = _load_required_prompt_yaml("historical_pattern_adjudication", ["system"])
+    return str(payload["system"]).strip()
+
+
+def build_historical_pattern_adjudication_prompt(
+    *,
+    query_for_prompt: str,
+    historical_pattern_blocks: str,
+    candidate_blocks: str,
+) -> str:
+    payload = _load_required_prompt_yaml("historical_pattern_adjudication", ["user"])
+    return render_prompt(
+        str(payload["user"]),
+        query_for_prompt=query_for_prompt,
+        historical_pattern_blocks=historical_pattern_blocks,
+        candidate_blocks=candidate_blocks,
+    )
+
+
 def build_value_stream_classification_prompt(
     *,
     ticket_id: str,
@@ -195,15 +233,20 @@ def build_jira_value_stream_verifier_prompt(
 
 __all__ = [
     "SelectionResult",
+    "BucketedValueStreamSelectionResult",
     "SelectedValueStream",
     "build_historical_enrichment_prompt",
     "build_historical_enrichment_system_prompt",
     "build_historical_gap_selection_prompt",
+    "build_historical_pattern_adjudication_prompt",
+    "build_historical_pattern_adjudication_system_prompt",
     "build_historical_selection_prompt",
     "build_historical_selection_system_prompt",
     "build_jira_value_stream_verifier_prompt",
     "build_jira_value_stream_verifier_system_prompt",
     "build_plain_selection_prompt",
+    "build_primary_related_selection_prompt",
+    "build_primary_related_selection_system_prompt",
     "build_selection_system_prompt",
     "build_value_stream_classification_prompt",
     "load_prompt_yaml",

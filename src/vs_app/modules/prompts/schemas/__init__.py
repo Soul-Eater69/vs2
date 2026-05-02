@@ -12,7 +12,9 @@ from .idea_card import (
 )
 from .summary import SummaryOutput
 from .value_stream import (
+    BucketedValueStreamSelectionResult,
     InferenceType,
+    RejectedCandidate,
     SelectedValueStream,
     SelectionResult,
     VsClassificationItem,
@@ -32,6 +34,8 @@ __all__ = [
     "SummaryOutput",
     # value_stream
     "InferenceType",
+    "BucketedValueStreamSelectionResult",
+    "RejectedCandidate",
     "SelectedValueStream",
     "SelectionResult",
     "VsClassificationItem",

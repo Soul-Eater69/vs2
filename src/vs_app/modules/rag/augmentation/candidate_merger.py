@@ -7,12 +7,18 @@ from typing import Dict, List
 
 logger = logging.getLogger(__name__)
 
+MAX_PRIMARY_CANDIDATES = 15
+MAX_RELATED_CANDIDATES = 15
+MAX_HISTORICAL_PATTERN_CANDIDATES = 20
+MAX_REVIEW_CANDIDATES = 8
+
 
 def merge_candidate_sources(
     semantic_candidates: List[dict],
     historical_support: List[dict],
     *,
     max_llm_candidates: int = 24,
+    enable_auto_select: bool = False,
     strong_support_count: int = 6,
     strong_support_score: float = 0.78,
     strong_confirmed_support_count: int = 4,
@@ -24,7 +30,15 @@ def merge_candidate_sources(
 ) -> dict:
     by_name: Dict[str, dict] = {}
 
-    for row in semantic_candidates:
+    semantic_rows = sorted(
+        [dict(row) for row in semantic_candidates],
+        key=lambda row: float(row.get("semantic_score", 0.0) or 0.0),
+        reverse=True,
+    )
+    for idx, row in enumerate(semantic_rows, start=1):
+        row["semantic_rank"] = idx
+
+    for row in semantic_rows:
         name = str(row.get("entity_name") or "").strip()
         if not name:
             continue
@@ -35,12 +49,15 @@ def merge_candidate_sources(
             "semantic_score": float(row.get("semantic_score", 0.0) or 0.0),
             "from_semantic": True,
             "from_historical": False,
+            "semantic_rank": int(row.get("semantic_rank", 0) or 0),
             "support_count": 0,
             "direct_count": 0,
             "implied_count": 0,
+            "official_unclassified_count": 0,
             "weighted_support_count": 0.0,
             "weighted_direct_count": 0.0,
             "weighted_implied_count": 0.0,
+            "weighted_official_unclassified_count": 0.0,
             "best_support_score": 0.0,
             "avg_support_score": 0.0,
             "supporting_ticket_ids": [],
@@ -68,12 +85,15 @@ def merge_candidate_sources(
                 "semantic_score": 0.0,
                 "from_semantic": False,
                 "from_historical": True,
+                "semantic_rank": None,
                 "support_count": 0,
                 "direct_count": 0,
                 "implied_count": 0,
+                "official_unclassified_count": 0,
                 "weighted_support_count": 0.0,
                 "weighted_direct_count": 0.0,
                 "weighted_implied_count": 0.0,
+                "weighted_official_unclassified_count": 0.0,
                 "best_support_score": 0.0,
                 "avg_support_score": 0.0,
                 "supporting_ticket_ids": [],
@@ -92,9 +112,13 @@ def merge_candidate_sources(
         existing["support_count"] = int(row.get("support_count", 0) or 0)
         existing["direct_count"] = int(row.get("direct_count", 0) or 0)
         existing["implied_count"] = int(row.get("implied_count", 0) or 0)
+        existing["official_unclassified_count"] = int(row.get("official_unclassified_count", 0) or 0)
         existing["weighted_support_count"] = float(row.get("weighted_support_count", 0.0) or 0.0)
         existing["weighted_direct_count"] = float(row.get("weighted_direct_count", 0.0) or 0.0)
         existing["weighted_implied_count"] = float(row.get("weighted_implied_count", 0.0) or 0.0)
+        existing["weighted_official_unclassified_count"] = float(
+            row.get("weighted_official_unclassified_count", 0.0) or 0.0
+        )
         existing["best_support_score"] = float(row.get("best_support_score", 0.0) or 0.0)
         existing["avg_support_score"] = float(row.get("avg_support_score", 0.0) or 0.0)
         existing["supporting_ticket_ids"] = list(row.get("supporting_ticket_ids") or [])
@@ -115,6 +139,10 @@ def merge_candidate_sources(
         row["historical_strength"] = _historical_strength(row)
         row["ranking_score"] = _ranking_score(row)
         row["candidate_lane"] = _candidate_lane(row)
+        evidence_tier, bucket_hint, evidence_summary = assign_evidence_tier(row)
+        row["evidence_tier"] = evidence_tier
+        row["decision_bucket_hint"] = bucket_hint
+        row["evidence_summary"] = evidence_summary
 
     merged.sort(
         key=lambda row: float(row.get("ranking_score", 0.0) or 0.0),
@@ -122,58 +150,31 @@ def merge_candidate_sources(
     )
 
     auto_selected: List[dict] = []
-    llm_candidate_pool: Dict[str, List[dict]] = {
-        "confirmed_direct": [],
-        "historical_recall": [],
-        "semantic_direct": [],
-    }
+    if enable_auto_select:
+        for row in merged:
+            if _should_auto_include_merged(
+                row,
+                support_count=strong_confirmed_support_count,
+                min_score=strong_confirmed_support_score,
+            ):
+                row["candidate_status"] = "auto_selected"
+                row["candidate_status_reason"] = "cross_confirmed_semantic_and_historical"
+                auto_selected.append(_to_selected_merged(row))
+                continue
 
-    for row in merged:
-        if _should_auto_include_merged(
-            row,
-            support_count=strong_confirmed_support_count,
-            min_score=strong_confirmed_support_score,
-        ):
-            row["candidate_status"] = "auto_selected"
-            row["candidate_status_reason"] = "cross_confirmed_semantic_and_historical"
-            auto_selected.append(_to_selected_merged(row))
-            continue
+            if _should_auto_include(
+                row,
+                support_count=strong_support_count,
+                min_score=strong_support_score,
+                strong_implied_count=strong_implied_support_count,
+                strong_implied_score=strong_implied_support_score,
+            ):
+                row["candidate_status"] = "auto_selected"
+                row["candidate_status_reason"] = "strong_historical_support"
+                auto_selected.append(_to_selected_value_stream(row))
 
-        if _should_auto_include(
-            row,
-            support_count=strong_support_count,
-            min_score=strong_support_score,
-            strong_implied_count=strong_implied_support_count,
-            strong_implied_score=strong_implied_support_score,
-        ):
-            row["candidate_status"] = "auto_selected"
-            row["candidate_status_reason"] = "strong_historical_support"
-            auto_selected.append(_to_selected_value_stream(row))
-            continue
-
-        lane = str(row.get("candidate_lane") or "")
-        if lane == "confirmed_direct":
-            llm_candidate_pool[lane].append(row)
-            continue
-
-        if lane == "historical_recall" and _should_send_historical_recall_to_llm(
-            row,
-            support_count=moderate_support_count,
-            min_score=moderate_support_score,
-        ):
-            llm_candidate_pool[lane].append(row)
-            continue
-
-        if lane == "semantic_direct" and _should_send_semantic_to_llm(row):
-            llm_candidate_pool[lane].append(row)
-            continue
-
-        row["candidate_status"] = "dropped_before_llm"
-        row["candidate_status_reason"] = "insufficient_support"
-
-    llm_candidates = _select_llm_candidates(
-        merged,
-        llm_candidate_pool,
+    llm_candidates = _select_bucketed_llm_candidates(
+        [row for row in merged if row.get("candidate_status") != "auto_selected"],
         max_llm_candidates=max_llm_candidates,
     )
 
@@ -194,6 +195,148 @@ def merge_candidate_sources(
 
 def _norm_name(value: str) -> str:
     return " ".join((value or "").strip().lower().split())
+
+
+def assign_evidence_tier(row: dict) -> tuple[str, str, str]:
+    from_semantic = bool(row.get("from_semantic"))
+    from_historical = bool(row.get("from_historical"))
+    semantic_rank = row.get("semantic_rank")
+
+    support_count = int(row.get("support_count", 0) or 0)
+    direct_count = int(row.get("direct_count", 0) or 0)
+    implied_count = int(row.get("implied_count", 0) or 0)
+    official_unclassified_count = int(row.get("official_unclassified_count", 0) or 0)
+
+    semantic_score = float(row.get("semantic_score", 0.0) or 0.0)
+    best_support_score = float(row.get("best_support_score", 0.0) or 0.0)
+    weighted_support = float(row.get("weighted_support_count", 0.0) or 0.0)
+
+    if from_semantic and from_historical:
+        if direct_count >= 1 or support_count >= 2:
+            return (
+                "strong_cross_evidence",
+                "primary_candidate",
+                "Current idea-card semantic evidence and historical support both point to this value stream.",
+            )
+        return (
+            "cross_evidence",
+            "primary_candidate",
+            "Current idea-card semantic evidence and historical support both mention this value stream.",
+        )
+
+    if from_semantic:
+        if isinstance(semantic_rank, int) and semantic_rank <= 5:
+            return (
+                "strong_semantic",
+                "primary_candidate",
+                "This value stream is one of the strongest semantic matches to the current idea card.",
+            )
+        if semantic_score >= 1.20:
+            return (
+                "strong_semantic",
+                "primary_candidate",
+                "This value stream has strong current idea-card semantic support.",
+            )
+        return (
+            "related_semantic",
+            "related_candidate",
+            "This value stream is semantically related to the current idea card but may not be primary.",
+        )
+
+    if from_historical:
+        if direct_count >= 2 and support_count >= 2 and best_support_score >= 0.60:
+            return (
+                "historical_pattern_candidate",
+                "historical_candidate",
+                "Similar historical tickets repeatedly included this value stream directly.",
+            )
+        if official_unclassified_count >= 2 and best_support_score >= 0.60:
+            return (
+                "historical_pattern_candidate",
+                "historical_candidate",
+                "Similar historical tickets officially included this value stream, but direct/implied classification is unavailable.",
+            )
+        if support_count >= 3 and weighted_support >= 0.75:
+            return (
+                "historical_pattern_candidate",
+                "historical_candidate",
+                "Multiple historical tickets suggest this value stream as a possible implied pattern.",
+            )
+        if implied_count >= 2:
+            return (
+                "weak_historical_pattern",
+                "needs_review",
+                "Historical implied support exists but is not strong enough for automatic inclusion.",
+            )
+        return (
+            "weak_historical",
+            "needs_review",
+            "Historical-only evidence is weak or isolated.",
+        )
+
+    return (
+        "weak",
+        "needs_review",
+        "No strong semantic or historical evidence.",
+    )
+
+
+def current_card_priority(row: dict) -> tuple:
+    return (
+        row.get("evidence_tier") == "strong_cross_evidence",
+        row.get("evidence_tier") == "strong_semantic",
+        float(row.get("semantic_score", 0.0) or 0.0),
+        int(row.get("direct_count", 0) or 0),
+        int(row.get("support_count", 0) or 0),
+    )
+
+
+def historical_pattern_priority(row: dict) -> tuple:
+    return (
+        int(row.get("direct_count", 0) or 0),
+        int(row.get("official_unclassified_count", 0) or 0),
+        int(row.get("implied_count", 0) or 0),
+        int(row.get("support_count", 0) or 0),
+        float(row.get("best_support_score", 0.0) or 0.0),
+        float(row.get("avg_support_score", 0.0) or 0.0),
+    )
+
+
+def _select_bucketed_llm_candidates(merged: List[dict], *, max_llm_candidates: int) -> List[dict]:
+    primary_pool: List[dict] = []
+    related_pool: List[dict] = []
+    historical_pool: List[dict] = []
+    review_pool: List[dict] = []
+
+    for row in merged:
+        hint = row.get("decision_bucket_hint")
+        if hint == "primary_candidate":
+            primary_pool.append(row)
+        elif hint == "related_candidate":
+            related_pool.append(row)
+        elif hint == "historical_candidate":
+            historical_pool.append(row)
+        else:
+            review_pool.append(row)
+
+    selected = (
+        sorted(primary_pool, key=current_card_priority, reverse=True)[:MAX_PRIMARY_CANDIDATES]
+        + sorted(related_pool, key=current_card_priority, reverse=True)[:MAX_RELATED_CANDIDATES]
+        + sorted(historical_pool, key=historical_pattern_priority, reverse=True)[:MAX_HISTORICAL_PATTERN_CANDIDATES]
+        + sorted(review_pool, key=historical_pattern_priority, reverse=True)[:MAX_REVIEW_CANDIDATES]
+    )
+    selected = selected[: max(0, max_llm_candidates)]
+    selected_keys = {_norm_name(str(row.get("entity_name") or "")) for row in selected}
+
+    for row in merged:
+        if _norm_name(str(row.get("entity_name") or "")) in selected_keys:
+            row["candidate_status"] = "sent_to_llm"
+            row["candidate_status_reason"] = str(row.get("decision_bucket_hint") or "needs_review")
+        else:
+            row["candidate_status"] = "dropped_before_llm"
+            row["candidate_status_reason"] = "llm_candidate_cap"
+
+    return selected
 
 
 def _historical_strength(row: dict) -> float:

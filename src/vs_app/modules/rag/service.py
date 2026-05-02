@@ -20,10 +20,20 @@ class ValueStreamRagCommand:
     top_k_historical: int | None = None
     top_k_value_streams: int | None = None
     exclude_source_ticket_from_historical: bool = True
+    enable_auto_select: bool = False
+    enable_rescue: bool = False
+    official_jira_labels: list[str] | None = None
 
 
 @dataclass(slots=True)
 class ValueStreamRagResult:
+    primary_value_streams: list[dict]
+    related_value_streams: list[dict]
+    historical_implied_value_streams: list[dict]
+    needs_review_value_streams: list[dict]
+    rejected_historical_patterns: list[dict]
+    official_jira_labels: list[str]
+    supervision_quality: dict[str, Any]
     selected_value_streams: list[dict]
     auto_selected_value_streams: list[dict]
     llm_selected_value_streams: list[dict]
@@ -101,9 +111,15 @@ class ValueStreamRagService:
         return (self.pipeline_fn or select_value_streams)(
             query,
             fetch_count=self._resolve_fetch_count(command),
+            top_k_value_streams=command.top_k_value_streams,
+            top_k_historical=command.top_k_historical,
             historical_faiss_dir=command.historical_faiss_dir,
             allowed_value_stream_names=command.allowed_value_stream_names,
             exclude_ticket_ids=exclude_ids,
+            use_llm_finalizer=command.use_llm_finalizer,
+            enable_auto_select=command.enable_auto_select,
+            enable_rescue=command.enable_rescue,
+            official_jira_labels=command.official_jira_labels,
         )
 
     async def _run_composed_flow(self, command: ValueStreamRagCommand) -> dict:
@@ -144,6 +160,13 @@ class ValueStreamRagService:
             payload = {"selected_value_streams": list(finalized or [])}
 
         payload.setdefault("auto_selected_value_streams", [])
+        payload.setdefault("primary_value_streams", list(payload.get("selected_value_streams", []) or []))
+        payload.setdefault("related_value_streams", [])
+        payload.setdefault("historical_implied_value_streams", [])
+        payload.setdefault("needs_review_value_streams", [])
+        payload.setdefault("rejected_historical_patterns", [])
+        payload.setdefault("official_jira_labels", list(command.official_jira_labels or []))
+        payload.setdefault("supervision_quality", build_supervision_quality(command.official_jira_labels or []))
         payload.setdefault("llm_selected_value_streams", [])
         payload.setdefault("rescued_confirmed_merged_value_streams", [])
         payload.setdefault("rescued_historical_gap_fill_value_streams", [])
@@ -199,8 +222,20 @@ class ValueStreamRagService:
 
     @staticmethod
     def _result_from_payload(payload: dict[str, Any]) -> ValueStreamRagResult:
+        primary = list(payload.get("primary_value_streams", []) or [])
+        selected = primary or list(payload.get("selected_value_streams", []) or [])
+        official_labels = list(payload.get("official_jira_labels", []) or payload.get("ground_truth", []) or [])
         return ValueStreamRagResult(
-            selected_value_streams=list(payload.get("selected_value_streams", []) or []),
+            primary_value_streams=primary,
+            related_value_streams=list(payload.get("related_value_streams", []) or []),
+            historical_implied_value_streams=list(payload.get("historical_implied_value_streams", []) or []),
+            needs_review_value_streams=list(payload.get("needs_review_value_streams", []) or []),
+            rejected_historical_patterns=list(payload.get("rejected_historical_patterns", []) or []),
+            official_jira_labels=official_labels,
+            supervision_quality=dict(
+                payload.get("supervision_quality", {}) or build_supervision_quality(official_labels)
+            ),
+            selected_value_streams=selected or primary,
             auto_selected_value_streams=list(payload.get("auto_selected_value_streams", []) or []),
             llm_selected_value_streams=list(payload.get("llm_selected_value_streams", []) or []),
             rescued_confirmed_merged_value_streams=list(
@@ -242,6 +277,40 @@ def _source_ticket_exclusions(command: ValueStreamRagCommand) -> list[str] | Non
         return None
     return [command.ticket_id]
 
+
+def build_supervision_quality(official_labels: list[str], *, human_verified: bool = False) -> dict:
+    count = len([x for x in official_labels if str(x).strip()])
+
+    if human_verified:
+        quality = "human_verified"
+        is_gold = True
+        notes = ["Official labels were human verified."]
+    elif count == 0:
+        quality = "missing"
+        is_gold = False
+        notes = ["No official Jira value-stream labels found."]
+    elif count == 1:
+        quality = "sparse_single_label"
+        is_gold = False
+        notes = [
+            "Only one official Jira value-stream label is attached.",
+            "The label set may be incomplete for broad idea cards.",
+        ]
+    else:
+        quality = "multi_label"
+        is_gold = False
+        notes = [
+            "Multiple official Jira value-stream labels are attached.",
+            "Still treated as silver supervision unless human verified.",
+        ]
+
+    return {
+        "official_label_count": count,
+        "quality": quality,
+        "is_gold": is_gold,
+        "notes": notes,
+    }
+
 __all__ = [
     "ValueStreamRagService",
     "ValueStreamRagCommand",
@@ -249,4 +318,5 @@ __all__ = [
     "RagImpactService",
     "ImpactAnalysisCommand",
     "ImpactAnalysisResult",
+    "build_supervision_quality",
 ]

@@ -51,7 +51,7 @@ class VsVerifierResult(BaseModel):
 # ---------------------------------------------------------------------------
 
 class SelectedValueStream(BaseModel):
-    entity_id: str = Field(description="The entity ID of the value stream")
+    entity_id: str = Field(default="", description="The entity ID of the value stream")
     entity_name: str = Field(description="The name of the value stream")
     confidence: float = Field(
         description="0.8-1.0 strong direct alignment, 0.5-0.7 partial, 0.3-0.4 weak but plausible"
@@ -71,8 +71,25 @@ class SelectionResult(BaseModel):
     )
 
 
+class RejectedCandidate(BaseModel):
+    entity_id: str = ""
+    entity_name: str
+    reason: str = ""
+
+
+class BucketedValueStreamSelectionResult(BaseModel):
+    primary_value_streams: list[SelectedValueStream] = Field(default_factory=list)
+    related_value_streams: list[SelectedValueStream] = Field(default_factory=list)
+    historical_implied_value_streams: list[SelectedValueStream] = Field(default_factory=list)
+    needs_review_value_streams: list[SelectedValueStream] = Field(default_factory=list)
+    rejected_candidates: list[RejectedCandidate] = Field(default_factory=list)
+    rejected_historical_patterns: list[RejectedCandidate] = Field(default_factory=list)
+
+
 __all__ = [
     "InferenceType",
+    "BucketedValueStreamSelectionResult",
+    "RejectedCandidate",
     "SelectedValueStream",
     "SelectionResult",
     "VsClassificationItem",

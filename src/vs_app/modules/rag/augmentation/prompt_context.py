@@ -4,9 +4,13 @@ import re
 from typing import Iterable, List
 
 from vs_app.modules.prompts.loader import (
+    build_historical_pattern_adjudication_prompt,
+    build_historical_pattern_adjudication_system_prompt,
     build_historical_gap_selection_prompt,
     build_historical_selection_prompt,
     build_historical_selection_system_prompt,
+    build_primary_related_selection_prompt,
+    build_primary_related_selection_system_prompt,
 )
 
 
@@ -14,6 +18,36 @@ def build_system_prompt(min_select: int = 4, max_select: int = 12) -> str:
     return build_historical_selection_system_prompt(
         min_select=min_select,
         max_select=max_select,
+    )
+
+
+def build_primary_related_system_prompt() -> str:
+    return build_primary_related_selection_system_prompt()
+
+
+def build_primary_related_prompt(query_for_prompt: str, candidates: List[dict]) -> str:
+    return build_primary_related_selection_prompt(
+        query_for_prompt=query_for_prompt,
+        candidate_blocks=format_candidate_blocks(candidates),
+    )
+
+
+def build_historical_pattern_system_prompt() -> str:
+    return build_historical_pattern_adjudication_system_prompt()
+
+
+def build_historical_pattern_prompt(
+    query_for_prompt: str,
+    candidates: List[dict],
+    historical_ticket_hits: List[dict] | None = None,
+) -> str:
+    return build_historical_pattern_adjudication_prompt(
+        query_for_prompt=query_for_prompt,
+        historical_pattern_blocks=format_historical_pattern_blocks(
+            candidates,
+            historical_ticket_hits or [],
+        ),
+        candidate_blocks=format_candidate_blocks(candidates),
     )
 
 
@@ -46,6 +80,15 @@ def format_candidate_blocks(candidates: List[dict]) -> str:
             f"Entity ID: {row.get('entity_id', '')}",
             f"Evidence bucket: {str(row.get('bucket') or '').strip() or 'unknown'}",
         ]
+        evidence_tier = str(row.get("evidence_tier") or "").strip()
+        if evidence_tier:
+            lines.append(f"Evidence tier: {evidence_tier}")
+        bucket_hint = str(row.get("decision_bucket_hint") or "").strip()
+        if bucket_hint:
+            lines.append(f"Decision bucket hint: {bucket_hint}")
+        evidence_summary = str(row.get("evidence_summary") or "").strip()
+        if evidence_summary:
+            lines.append(f"Evidence summary: {evidence_summary}")
 
         lane = str(row.get("candidate_lane") or "").strip()
         if lane:
@@ -145,6 +188,79 @@ def format_historical_ticket_hits(ticket_hits: List[dict], *, limit: int = 10) -
     return "\n\n".join(blocks)
 
 
+def format_historical_pattern_blocks(candidates: List[dict], historical_ticket_hits: List[dict]) -> str:
+    hits_by_id = {
+        str(hit.get("ticket_id") or "").strip(): hit
+        for hit in historical_ticket_hits or []
+        if str(hit.get("ticket_id") or "").strip()
+    }
+    blocks: List[str] = []
+    for row in order_candidates(candidates):
+        name = str(row.get("entity_name") or "").strip()
+        if not name:
+            continue
+        lines = [
+            f"Candidate: {name}",
+            f"Evidence type: {row.get('bucket') or 'historical_only'}",
+            f"Evidence tier: {row.get('evidence_tier') or 'unknown'}",
+            f"Decision bucket hint: {row.get('decision_bucket_hint') or 'needs_review'}",
+            f"Current-card semantic support: {_current_card_support_text(row)}",
+            (
+                "Historical support type: "
+                f"{_historical_support_type(row)}"
+            ),
+            (
+                "Historical support counts: "
+                f"{int(row.get('direct_count', 0) or 0)} direct, "
+                f"{int(row.get('implied_count', 0) or 0)} implied, "
+                f"{int(row.get('official_unclassified_count', 0) or 0)} official-unclassified"
+            ),
+            "Historical pattern support:",
+        ]
+        ticket_ids = _text_list(row.get("supporting_ticket_ids") or [])
+        reasons_by_ticket = _reasons_by_ticket(row.get("historical_reasons") or [])
+        if not ticket_ids and reasons_by_ticket:
+            ticket_ids = list(reasons_by_ticket)
+
+        if not ticket_ids:
+            lines.append("1. No ticket-level pattern context was available.")
+        for idx, ticket_id in enumerate(ticket_ids[:5], start=1):
+            hit = hits_by_id.get(ticket_id, {})
+            summary = " ".join(str(hit.get("summary_preview") or "").split())
+            if not summary:
+                summary = " ".join(reasons_by_ticket.get(ticket_id, [""])[:1]).strip()
+            direct_names = _text_list(hit.get("direct_vs_names") or [])
+            implied_names = _text_list(hit.get("implied_vs_names") or [])
+            official_names = _text_list(hit.get("value_stream_names") or [])
+            why = " ".join(reasons_by_ticket.get(ticket_id, [])[:1]).strip()
+            lines.extend(
+                [
+                    f"{idx}. Old ticket ID: {ticket_id}",
+                    f"   Old ticket summary: {summary[:420] if summary else 'not available'}",
+                    (
+                        "   Old direct value streams: "
+                        f"{', '.join(direct_names[:8]) if direct_names else 'none listed'}"
+                    ),
+                    (
+                        "   Old implied value streams: "
+                        f"{', '.join(implied_names[:8]) if implied_names else 'none listed'}"
+                    ),
+                ]
+            )
+            if official_names and not direct_names and not implied_names:
+                lines.append(
+                    "   Old official-unclassified value streams: "
+                    f"{', '.join(official_names[:8])}"
+                )
+            if why:
+                lines.append(f"   Why this was implied or relevant: {why[:360]}")
+        lines.append("Adjudication question:")
+        lines.append("Does this old implied pattern transfer to the new idea card?")
+        blocks.append("\n".join(lines))
+
+    return "\n\n".join(blocks) if blocks else "No historical pattern candidates were provided."
+
+
 def format_precedent_block(idx: int, item: dict) -> str:
     direct = sorted(item["direct_candidates"])
     implied = sorted(item["implied_candidates"])
@@ -193,7 +309,11 @@ def add_precedent(
 
 
 def parse_analog_reason(reason: str) -> tuple[str, str, str] | None:
-    match = re.match(r"^\[([^/\]]+)\s*/\s*(direct|implied)\]\s*(.*)$", reason, re.IGNORECASE)
+    match = re.match(
+        r"^\[([^/\]]+)\s*/\s*(direct|implied|official_unclassified)\]\s*(.*)$",
+        reason,
+        re.IGNORECASE,
+    )
     if not match:
         return None
     return (
@@ -221,10 +341,12 @@ def order_candidates(candidates: List[dict]) -> List[dict]:
 def _historical_support_lines(row: dict, *, prefix: str = "Historical support") -> List[str]:
     direct_count = int(row.get("direct_count", 0) or 0)
     implied_count = int(row.get("implied_count", 0) or 0)
+    official_unclassified_count = int(row.get("official_unclassified_count", 0) or 0)
     return [
         (
             f"{prefix}: {int(row.get('support_count', 0) or 0)} ticket signals "
-            f"({direct_count} direct, {implied_count} implied), "
+            f"({direct_count} direct, {implied_count} implied, "
+            f"{official_unclassified_count} official-unclassified), "
             f"best similarity {float(row.get('best_support_score', 0.0) or 0.0):.4f}, "
             f"average similarity {float(row.get('avg_support_score', 0.0) or 0.0):.4f}"
         )
@@ -235,12 +357,44 @@ def _ordered_analog_reasons(values: Iterable[object]) -> List[str]:
     reasons = _text_list(values)
     direct_reasons = [reason for reason in reasons if "/ direct]" in reason]
     implied_reasons = [reason for reason in reasons if "/ implied]" in reason]
+    official_reasons = [reason for reason in reasons if "/ official_unclassified]" in reason]
     other_reasons = [
         reason
         for reason in reasons
-        if reason not in direct_reasons and reason not in implied_reasons
+        if reason not in direct_reasons and reason not in implied_reasons and reason not in official_reasons
     ]
-    return direct_reasons + implied_reasons + other_reasons
+    return direct_reasons + implied_reasons + official_reasons + other_reasons
+
+
+def _current_card_support_text(row: dict) -> str:
+    if not row.get("from_semantic"):
+        return "none"
+    if float(row.get("semantic_score", 0.0) or 0.0) >= 1.20:
+        return "strong"
+    return "weak"
+
+
+def _historical_support_type(row: dict) -> str:
+    if not row.get("from_historical"):
+        return "none"
+    if int(row.get("direct_count", 0) or 0):
+        return "direct"
+    if int(row.get("implied_count", 0) or 0):
+        return "implied"
+    if int(row.get("official_unclassified_count", 0) or 0):
+        return "official_unclassified"
+    return "historical"
+
+
+def _reasons_by_ticket(values: Iterable[object]) -> dict[str, List[str]]:
+    out: dict[str, List[str]] = {}
+    for reason in _text_list(values):
+        parsed = parse_analog_reason(reason)
+        if not parsed:
+            continue
+        ticket_id, _inference_type, snippet = parsed
+        out.setdefault(ticket_id, []).append(snippet)
+    return out
 
 
 def _text_list(values: Iterable[object]) -> List[str]:

@@ -13,6 +13,8 @@ class ValueStreamRagRequest(BaseModel):
     top_k_value_streams: int = 20
     use_llm_finalizer: bool = True
     exclude_source_ticket_from_historical: bool = True
+    enable_auto_select: bool = False
+    enable_rescue: bool = False
 
     @model_validator(mode="after")
     def validate_query_input(self) -> "ValueStreamRagRequest":

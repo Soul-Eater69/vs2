@@ -91,6 +91,18 @@ async def ingest_ticket_summary_payload(
         for row in doc.value_streams
         if row.get("inference_type") == "implied" and row.get("vs_name")
     ]
+    doc.official_label_count = len(doc.value_stream_names)
+    if not doc.value_stream_names:
+        doc.supervision_quality = "missing"
+    elif len(doc.value_stream_names) == 1:
+        doc.supervision_quality = "sparse_single_label"
+    else:
+        doc.supervision_quality = "multi_label"
+    doc.supervision_is_gold = False
+    if doc.value_stream_names and not doc.value_streams:
+        doc.direct_implied_classification_status = "classification_missing"
+    else:
+        doc.direct_implied_classification_status = "ok"
 
     if embedding_client is not None:
         doc.summary_embedding = _embed(

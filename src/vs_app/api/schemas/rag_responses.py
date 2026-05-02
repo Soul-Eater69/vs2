@@ -6,6 +6,13 @@ from pydantic import BaseModel, Field
 
 
 class ValueStreamRagResponse(BaseModel):
+    primary_value_streams: list[dict] = Field(default_factory=list)
+    related_value_streams: list[dict] = Field(default_factory=list)
+    historical_implied_value_streams: list[dict] = Field(default_factory=list)
+    needs_review_value_streams: list[dict] = Field(default_factory=list)
+    rejected_historical_patterns: list[dict] = Field(default_factory=list)
+    official_jira_labels: list[str] = Field(default_factory=list)
+    supervision_quality: dict[str, Any] = Field(default_factory=dict)
     selected_value_streams: list[dict] = Field(default_factory=list)
     auto_selected_value_streams: list[dict] = Field(default_factory=list)
     llm_selected_value_streams: list[dict] = Field(default_factory=list)
@@ -33,8 +40,22 @@ class ValueStreamRagResponse(BaseModel):
 
     @classmethod
     def from_result(cls, result: object) -> "ValueStreamRagResponse":
+        primary = list(getattr(result, "primary_value_streams", []) or [])
+        selected = primary or list(getattr(result, "selected_value_streams", []) or [])
+        official_labels = list(getattr(result, "official_jira_labels", []) or [])
         return cls(
-            selected_value_streams=list(getattr(result, "selected_value_streams", []) or []),
+            primary_value_streams=primary,
+            related_value_streams=list(getattr(result, "related_value_streams", []) or []),
+            historical_implied_value_streams=list(
+                getattr(result, "historical_implied_value_streams", []) or []
+            ),
+            needs_review_value_streams=list(getattr(result, "needs_review_value_streams", []) or []),
+            rejected_historical_patterns=list(
+                getattr(result, "rejected_historical_patterns", []) or []
+            ),
+            official_jira_labels=official_labels,
+            supervision_quality=dict(getattr(result, "supervision_quality", {}) or {}),
+            selected_value_streams=selected or primary,
             auto_selected_value_streams=list(getattr(result, "auto_selected_value_streams", []) or []),
             llm_selected_value_streams=list(getattr(result, "llm_selected_value_streams", []) or []),
             rescued_confirmed_merged_value_streams=list(
@@ -73,4 +94,5 @@ class ValueStreamRagResponse(BaseModel):
             historical_excluded_ticket_ids=list(
                 getattr(result, "historical_excluded_ticket_ids", []) or []
             ),
+            ground_truth=official_labels,
         )

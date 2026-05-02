@@ -194,6 +194,13 @@ def _summary_to_document(summary: dict) -> Document:
         "direct_vs_names": summary.get("direct_vs_names", []),
         "implied_vs_names": summary.get("implied_vs_names", []),
         "label_source": summary.get("label_source", ""),
+        "official_label_count": int(summary.get("official_label_count", 0) or 0),
+        "supervision_quality": summary.get("supervision_quality", ""),
+        "supervision_is_gold": bool(summary.get("supervision_is_gold", False)),
+        "direct_implied_classification_status": summary.get(
+            "direct_implied_classification_status",
+            "",
+        ),
     }
     return Document(page_content=_summary_text(summary), metadata=metadata)
 

@@ -131,9 +131,11 @@ def _build_support_from_faiss_hits(ticket_hits: List[dict]) -> List[dict]:
                     "support_count": 0,
                     "direct_count": 0,
                     "implied_count": 0,
+                    "official_unclassified_count": 0,
                     "weighted_support_count": 0.0,
                     "weighted_direct_count": 0.0,
                     "weighted_implied_count": 0.0,
+                    "weighted_official_unclassified_count": 0.0,
                     "best_support_score": 0.0,
                     "total_score": 0.0,
                     "supporting_ticket_ids": [],
@@ -150,6 +152,9 @@ def _build_support_from_faiss_hits(ticket_hits: List[dict]) -> List[dict]:
             if inference_type == "implied":
                 entry["implied_count"] += 1
                 entry["weighted_implied_count"] += per_ticket_weight
+            elif inference_type == "official_unclassified":
+                entry["official_unclassified_count"] += 1
+                entry["weighted_official_unclassified_count"] += per_ticket_weight
             else:
                 entry["direct_count"] += 1
                 entry["weighted_direct_count"] += per_ticket_weight
@@ -178,6 +183,10 @@ def _build_support_from_faiss_hits(ticket_hits: List[dict]) -> List[dict]:
         row["weighted_support_count"] = round(float(row["weighted_support_count"]), 4)
         row["weighted_direct_count"] = round(float(row["weighted_direct_count"]), 4)
         row["weighted_implied_count"] = round(float(row["weighted_implied_count"]), 4)
+        row["weighted_official_unclassified_count"] = round(
+            float(row["weighted_official_unclassified_count"]),
+            4,
+        )
         rows.append(row)
 
     return sorted(
@@ -194,20 +203,11 @@ def _build_support_from_faiss_hits(ticket_hits: List[dict]) -> List[dict]:
 def _extract_hit_value_stream_support(hit: dict) -> List[dict]:
     """Read ingestion-time value-stream labels from a FAISS summary hit.
 
-    Current summaries must contain direct_vs_names and implied_vs_names. If those
-    fields are absent or empty, the hit contributes no value-stream support.
+    Prefer direct/implied classifications. If a historical index predates that
+    classification but still has official Jira value_stream_names, contribute
+    those labels as official_unclassified support.
     """
     label_source = str(hit.get("label_source") or "").strip()
-    all_names = _dedupe_text_list(
-        list(hit.get("direct_vs_names") or []) + list(hit.get("implied_vs_names") or [])
-    )
-    metadata_ids = [str(value).strip() for value in (hit.get("value_stream_ids") or [])]
-    id_by_name = {
-        name: metadata_ids[idx]
-        for idx, name in enumerate(all_names)
-        if idx < len(metadata_ids) and metadata_ids[idx]
-    }
-
     direct_names = _dedupe_text_list(hit.get("direct_vs_names") or [])
     direct_set = {name.lower() for name in direct_names}
     implied_names = [
@@ -215,13 +215,38 @@ def _extract_hit_value_stream_support(hit: dict) -> List[dict]:
         for name in _dedupe_text_list(hit.get("implied_vs_names") or [])
         if name.lower() not in direct_set
     ]
+    stream_names = direct_names + implied_names
+    fallback_to_official = False
+    if not stream_names:
+        stream_names = _dedupe_text_list(hit.get("value_stream_names") or [])
+        fallback_to_official = True
 
-    stream_names = direct_names + [name for name in implied_names if name.lower() not in direct_set]
+    all_names = _dedupe_text_list(stream_names)
+    metadata_ids = [str(value).strip() for value in (hit.get("value_stream_ids") or [])]
+    id_by_name = {
+        name: metadata_ids[idx]
+        for idx, name in enumerate(all_names)
+        if idx < len(metadata_ids) and metadata_ids[idx]
+    }
+
     if not stream_names:
         return []
 
     per_ticket_weight = 1.0 / max(len(stream_names), 1)
     rows: List[dict] = []
+    if fallback_to_official:
+        for name in stream_names:
+            rows.append(
+                {
+                    "entity_name": name,
+                    "entity_id": id_by_name.get(name, ""),
+                    "inference_type": "official_unclassified",
+                    "label_source": label_source,
+                    "per_ticket_weight": per_ticket_weight,
+                }
+            )
+        return rows
+
     for name in direct_names:
         rows.append(
             {
