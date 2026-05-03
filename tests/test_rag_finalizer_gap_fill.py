@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from vs_app.modules.rag.augmentation.finalizer import (
+from vs_app.modules.rag.augmentation.legacy_finalizer import (
     _direct_selection_max,
     _finalize_selected,
     _split_llm_candidates,

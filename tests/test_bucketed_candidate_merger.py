@@ -39,6 +39,7 @@ def test_bucketed_merger_assigns_evidence_tiers_and_hints() -> None:
                 "weighted_support_count": 1.2,
                 "best_support_score": 0.68,
                 "avg_support_score": 0.6,
+                "supporting_ticket_ids": ["IDMT-1", "IDMT-2", "IDMT-3"],
             },
             {
                 "entity_id": "vs-4",

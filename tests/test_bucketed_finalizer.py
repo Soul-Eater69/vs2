@@ -61,3 +61,33 @@ def test_bucket_sanitizer_dedupes_to_highest_priority_bucket() -> None:
 
     assert [row["entity_name"] for row in result["primary_value_streams"]] == ["Manage Member Care"]
     assert result["needs_review_value_streams"] == []
+
+
+def test_deterministic_fallback_keeps_historical_only_out_of_primary() -> None:
+    candidates = [
+        _candidate("Manage Invoice and Payment", "historical_candidate", historical=True),
+    ]
+
+    result = deterministic_bucket_fallback(candidates)
+
+    assert result["primary_value_streams"] == []
+    assert result["selected_value_streams"] == result["primary_value_streams"]
+    assert result["historical_implied_value_streams"][0]["entity_name"] == "Manage Invoice and Payment"
+
+
+def test_deterministic_fallback_preserves_rejected_historical_patterns_field() -> None:
+    candidates = [_candidate("Establish Product Offering", "primary_candidate", semantic=True)]
+
+    result = deterministic_bucket_fallback(candidates)
+
+    assert "rejected_historical_patterns" in result
+    assert result["rejected_historical_patterns"] == []
+
+
+def test_generate_value_streams_rescue_is_off_by_default() -> None:
+    import inspect
+
+    from vs_app.modules.rag.augmentation.finalizer import generate_value_streams
+
+    signature = inspect.signature(generate_value_streams)
+    assert signature.parameters["enable_rescue"].default is False

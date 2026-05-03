@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from vs_app.modules.rag.augmentation.finalizer import _split_llm_candidates
+from vs_app.modules.rag.augmentation.legacy_finalizer import _split_llm_candidates
 from vs_app.modules.rag.augmentation.prompt_context import build_historical_gap_prompt
 
 
