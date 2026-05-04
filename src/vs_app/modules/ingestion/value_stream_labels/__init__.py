@@ -3,8 +3,7 @@ from .link_classification import classify_links
 from .theme_extraction import extract_themes, resolve_value_streams
 from .value_stream_mapping import (
     canonicalize_value_stream_names,
-    merge_value_stream_mappings,
-    resolve_implementation_theme_value_streams,
+    resolve_theme_value_stream_mapping,
     resolve_value_stream_epics_mapping,
     resolve_value_stream_mapping,
 )
@@ -15,8 +14,7 @@ __all__ = [
     "extract_epics",
     "extract_themes",
     "map_value_streams_to_epics",
-    "merge_value_stream_mappings",
-    "resolve_implementation_theme_value_streams",
+    "resolve_theme_value_stream_mapping",
     "resolve_value_stream_epics_mapping",
     "resolve_value_stream_mapping",
     "resolve_value_streams",

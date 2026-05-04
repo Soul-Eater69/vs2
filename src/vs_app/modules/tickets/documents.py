@@ -25,10 +25,7 @@ class TicketSummaryDocument:
     direct_vs_names: list[str] = field(default_factory=list)
     implied_vs_names: list[str] = field(default_factory=list)
     value_streams: list[dict[str, str]] = field(default_factory=list)
-    official_label_count: int = 0
-    supervision_quality: str = ""
     supervision_is_gold: bool = False
-    direct_implied_classification_status: str = ""
 
     summary_embedding: list[float] = field(default_factory=list)
 
@@ -70,13 +67,7 @@ class TicketSummaryDocument:
             direct_vs_names=doc.get("direct_vs_names", []),
             implied_vs_names=doc.get("implied_vs_names", []),
             value_streams=doc.get("value_streams", []),
-            official_label_count=int(doc.get("official_label_count", 0) or 0),
-            supervision_quality=doc.get("supervision_quality", ""),
             supervision_is_gold=bool(doc.get("supervision_is_gold", False)),
-            direct_implied_classification_status=doc.get(
-                "direct_implied_classification_status",
-                "",
-            ),
             summary_embedding=doc.get("summary_embedding", []),
         )
 
