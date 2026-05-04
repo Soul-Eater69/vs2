@@ -19,9 +19,6 @@ async def ingest_ticket(
     command = IngestTicketCommand(
         ticket_id=ticket_id,
         source=request.source,
-        mode=request.mode,
-        force=request.force,
-        persist_debug=request.persist_debug,
     )
     result = await container.ingestion.ingest_ticket(command)
     return IngestTicketResponse.from_result(result)

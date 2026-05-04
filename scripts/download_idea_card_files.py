@@ -34,7 +34,6 @@ from urllib.parse import unquote, urlparse
 from dotenv import load_dotenv
 
 from vs_app.container import build_ticket_fetcher
-from vs_app.integrations.clients.sharepoint import SharePointClient
 
 load_dotenv()
 
@@ -97,11 +96,10 @@ async def run(input_path: Path, out_dir: Path, *, verbose: bool = True) -> tuple
     out_dir.mkdir(parents=True, exist_ok=True)
     files_dir = out_dir / "files"
     files_dir.mkdir(parents=True, exist_ok=True)
-    sharepoint_client = SharePointClient()
 
     report_rows: list[dict[str, Any]] = []
     total = len(rows)
-    async with build_ticket_fetcher(source="jira", verify_ssl=False, sharepoint_client=sharepoint_client) as ticket_client:
+    async with build_ticket_fetcher(source="jira", verify_ssl=False) as ticket_client:
         for idx, row in enumerate(rows, start=1):
             ticket_id = str(row.get("ticket_id") or "").strip().upper()
             if not ticket_id:

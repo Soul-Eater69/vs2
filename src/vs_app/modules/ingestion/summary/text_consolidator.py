@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
-from typing import Any, Optional
-from urllib.parse import unquote, urlparse
+from typing import Any
 
 from vs_app.shared.text_cleaning import clean_extracted_text, text_looks_weak
 from vs_app.modules.tickets.text_formatting import (
@@ -26,14 +24,12 @@ _DEFAULT_MAX_PREFETCH_ATTACHMENTS = 6
 _DEFAULT_MAX_PREFETCH_ATTACHMENT_SIZE = 60_000_000
 
 _SUPPORTED_EXTENSIONS = {"pptx", "ppt", "pdf", "docx", "doc"}
-_SHAREPOINT_HOSTS = ("sharepoint.com", "sharepoint-df.com", "my.sharepoint")
 
 
 async def consolidate_ticket_text(
     ticket_data: dict,
     jira_client: Any,
     cfg: Any,
-    sharepoint_client: Optional[Any] = None,
 ) -> str:
     fields: dict = ticket_data.get("fields", {}) or {}
     ticket_key = str(ticket_data.get("key") or "")
@@ -44,84 +40,27 @@ async def consolidate_ticket_text(
         max_comments=3,
     )
 
-    description_links, api_attachments = _split_attachments(ticket_data, fields)
+    api_attachments = _jira_attachments(ticket_data, fields)
     max_docs = int(getattr(cfg, "max_documents", _DEFAULT_MAX_DOCUMENTS) or _DEFAULT_MAX_DOCUMENTS)
-
-    sharepoint_parts, unavailable = await _resolve_sharepoint_links(
-        description_links, sharepoint_client, cfg, budget=max_docs
-    )
-    doc_parts = await _resolve_jira_documents(
-        api_attachments, jira_client, cfg, budget=max_docs - len(sharepoint_parts)
-    )
+    doc_parts = await _resolve_jira_documents(api_attachments, jira_client, cfg, budget=max_docs)
 
     parts: list[str] = []
     if description_text:
         parts.append(f"[DESCRIPTION]\n{description_text[:_MAX_DESCRIPTION_CHARS]}")
-    # SharePoint content first — most likely to be the primary idea card
-    parts.extend(sharepoint_parts)
     parts.extend(doc_parts)
-    if unavailable:
-        hints = "\n".join(f"- {fn}" for fn in unavailable)
-        parts.append(f"[LINKED DOCUMENTS - CONTENT UNAVAILABLE]\n{hints}")
     for idx, comment in enumerate(comment_texts, start=1):
         parts.append(f"[COMMENT {idx}]\n{comment[:_MAX_COMMENT_CHARS]}")
 
-    logger.debug(
-        "%s: %d Jira doc(s), %d SharePoint doc(s), %d unavailable link(s)",
-        ticket_key or "<unknown>",
-        len(doc_parts), len(sharepoint_parts), len(unavailable),
-    )
-    if not (sharepoint_parts or doc_parts):
+    logger.debug("%s: %d Jira doc(s)", ticket_key or "<unknown>", len(doc_parts))
+    if not doc_parts:
         logger.info("No document content resolved for %s; using ticket body only", ticket_key or "<unknown>")
 
     consolidated = "\n\n".join(p for p in parts if p).strip()
     return consolidated[:_MAX_TOTAL_CHARS]
 
 
-def _split_attachments(ticket_data: dict, fields: dict) -> tuple[list[dict], list[dict]]:
-    """Return (description_links, api_attachments) from the ticket payload."""
-    all_atts = list(ticket_data.get("attachments") or [])
-    desc_links = list(ticket_data.get("description_attachments") or []) or [
-        a for a in all_atts if a.get("is_description_link")
-    ]
-    api_atts = [a for a in all_atts if not a.get("is_description_link")] or list(
-        fields.get("attachment") or []
-    )
-    return desc_links, api_atts
-
-
-async def _resolve_sharepoint_links(
-    description_links: list[dict],
-    sharepoint_client: Optional[Any],
-    cfg: Any,
-    budget: int,
-) -> tuple[list[str], list[str]]:
-    """Fetch SharePoint links (up to budget) in parallel. Returns (parts, unavailable_filenames)."""
-    urls = [
-        u for u in (str(lnk.get("url") or lnk.get("content") or "") for lnk in description_links)
-        if u and _is_sharepoint(u)
-    ][:max(0, budget)]
-    if not urls:
-        return [], []
-
-    if sharepoint_client is not None:
-        fetched = await asyncio.gather(
-            *[asyncio.to_thread(_fetch_sharepoint_text, u, sharepoint_client, cfg) for u in urls]
-        )
-    else:
-        fetched = [(_filename_from_url(u), "") for u in urls]
-
-    parts: list[str] = []
-    unavailable: list[str] = []
-    for filename, text in fetched:
-        ext = _ext_of(filename)
-        if ext not in _SUPPORTED_EXTENSIONS:
-            continue
-        if text and not text_looks_weak(text, min_words=30):
-            parts.append(f"[LINKED DOCUMENT: {filename}]\n{text[:_MAX_ATTACHMENT_CHARS]}")
-        elif filename:
-            unavailable.append(filename)
-    return parts, unavailable
+def _jira_attachments(ticket_data: dict, fields: dict) -> list[dict]:
+    return list(ticket_data.get("attachments") or []) or list(fields.get("attachment") or [])
 
 
 async def _resolve_jira_documents(
@@ -145,46 +84,6 @@ async def _resolve_jira_documents(
         parts.append(f"[DOCUMENT: {filename}]\n{text[:_MAX_ATTACHMENT_CHARS]}")
     return parts
 
-
-# ---------------------------------------------------------------------------
-# SharePoint helpers
-# ---------------------------------------------------------------------------
-
-def _fetch_sharepoint_text(url: str, sharepoint_client: Any, cfg: Any) -> tuple[str, str]:
-    """Sync: resolve URL → download → extract. Returns (filename, text)."""
-    try:
-        item = sharepoint_client.resolve_browser_url(url)
-        if not item:
-            return _filename_from_url(url), ""
-        filename = str(item.get("name") or "")
-        if _ext_of(filename) not in _SUPPORTED_EXTENSIONS:
-            return filename, ""
-        download_url = str(item.get("@microsoft.graph.downloadUrl") or "")
-        if not download_url:
-            return filename, ""
-        file_bytes = sharepoint_client.get_file_content_by_url(download_url)
-        if not file_bytes:
-            return filename, ""
-        return filename, _extract_bytes_to_text(file_bytes, {"filename": filename}, cfg)
-    except Exception as exc:
-        logger.warning("SharePoint fetch failed for %s: %s", url[:80], exc)
-        return _filename_from_url(url), ""
-
-
-def _is_sharepoint(url: str) -> bool:
-    host = urlparse(url).netloc.lower()
-    return any(sp in host for sp in _SHAREPOINT_HOSTS)
-
-
-def _filename_from_url(url: str) -> str:
-    """Extract filename from URL path; returns empty string for opaque sharing tokens."""
-    segment = unquote(urlparse(url).path).rsplit("/", 1)[-1]
-    return segment if "." in segment else ""
-
-
-# ---------------------------------------------------------------------------
-# Attachment helpers
-# ---------------------------------------------------------------------------
 
 def _document_attachments(attachments: list[dict]) -> list[dict]:
     return [a for a in attachments if _ext_of(a.get("filename", "")) in _SUPPORTED_EXTENSIONS]

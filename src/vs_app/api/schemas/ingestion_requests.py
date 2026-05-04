@@ -7,6 +7,3 @@ from pydantic import BaseModel
 
 class IngestTicketRequest(BaseModel):
     source: Literal["jira"] = "jira"
-    mode: Literal["summary"] = "summary"
-    force: bool = False
-    persist_debug: bool = False

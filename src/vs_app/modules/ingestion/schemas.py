@@ -4,16 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .modes import IngestionMode, TicketSourceName
-
 
 @dataclass(slots=True)
 class IngestTicketCommand:
     ticket_id: str
-    source: TicketSourceName = "jira"
-    mode: IngestionMode = "summary"
-    force: bool = False
-    persist_debug: bool = False
+    source: str = "jira"
 
 
 @dataclass(slots=True)
