@@ -9,6 +9,7 @@ from typing import Any
 from langchain_core.documents import Document
 
 from vs_app.integrations.clients.embedding import EmbeddingClient
+from vs_app.modules.ingestion.supervision import derive_supervision_metadata
 from vs_app.modules.rag.query.retrieval_summary import format_structured_summary_text
 
 logger = logging.getLogger(__name__)
@@ -186,6 +187,7 @@ def _load_chunk_artifacts(output_dir: Path) -> list[dict]:
 
 def _summary_to_document(summary: dict) -> Document:
     ticket_id = str(summary.get("ticket_id") or "").strip()
+    supervision = derive_supervision_metadata(summary)
     metadata = {
         "doc_type": "summary",
         "ticket_id": ticket_id,
@@ -193,14 +195,16 @@ def _summary_to_document(summary: dict) -> Document:
         "value_stream_ids": summary.get("value_stream_ids", []),
         "direct_vs_names": summary.get("direct_vs_names", []),
         "implied_vs_names": summary.get("implied_vs_names", []),
-        "label_source": summary.get("label_source", ""),
-        "official_label_count": int(summary.get("official_label_count", 0) or 0),
-        "supervision_quality": summary.get("supervision_quality", ""),
-        "supervision_is_gold": bool(summary.get("supervision_is_gold", False)),
-        "direct_implied_classification_status": summary.get(
-            "direct_implied_classification_status",
-            "",
+        "official_label_source": summary.get(
+            "official_label_source",
+            summary.get("label_source", ""),
         ),
+        "official_label_count": supervision["official_label_count"],
+        "supervision_quality": supervision["supervision_quality"],
+        "supervision_is_gold": supervision["supervision_is_gold"],
+        "direct_implied_classification_status": supervision[
+            "direct_implied_classification_status"
+        ],
     }
     return Document(page_content=_summary_text(summary), metadata=metadata)
 

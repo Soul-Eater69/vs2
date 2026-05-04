@@ -1,13 +1,13 @@
 from pathlib import Path
 import json
 import shutil
+import uuid
 
 from jobs.update_faiss_index import count_chunk_artifacts, count_summary_artifacts
 
 
 def test_counts_aggregate_summary_and_chunk_artifacts() -> None:
-    tmp_dir = Path("pytest-cache-files-faiss-job-test")
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir = Path(f"pytest-cache-files-faiss-job-test-{uuid.uuid4().hex}")
     tmp_dir.mkdir()
     try:
         (tmp_dir / "summaries.json").write_text(
@@ -26,8 +26,7 @@ def test_counts_aggregate_summary_and_chunk_artifacts() -> None:
 
 
 def test_counts_per_ticket_summary_and_chunk_artifacts() -> None:
-    tmp_dir = Path("pytest-cache-files-faiss-job-test")
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir = Path(f"pytest-cache-files-faiss-job-test-{uuid.uuid4().hex}")
     try:
         ticket_dir = tmp_dir / "IDMT-1"
         ticket_dir.mkdir(parents=True)

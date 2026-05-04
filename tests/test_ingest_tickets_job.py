@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import shutil
+import uuid
 
 from jobs.ingest_tickets import (
     ensure_value_stream_labels,
@@ -20,8 +21,7 @@ def test_resolve_ticket_ids_dedupes_uppercases_and_limits() -> None:
 
 
 def test_load_ticket_ids_from_text_and_json_files() -> None:
-    tmp_dir = Path("pytest-cache-files-ingest-job-test")
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir = Path(f"pytest-cache-files-ingest-job-test-{uuid.uuid4().hex}")
     tmp_dir.mkdir()
     try:
         text_path = tmp_dir / "tickets.txt"
@@ -61,10 +61,10 @@ def test_ensure_value_stream_labels_uses_issue_link_mapping() -> None:
 
     assert ticket_data["value_stream_ids"] == ["GROUP-1"]
     assert ticket_data["value_stream_names"] == ["Issue Payment"]
-    assert ticket_data["value_stream_label_source"] == "jira_issuelinks"
+    assert ticket_data["official_label_source"] == "jira_issuelinks"
 
 
-def test_ensure_value_stream_labels_does_not_fallback_to_themes() -> None:
+def test_ensure_value_stream_labels_uses_implemented_by_themes() -> None:
     ticket_data = {
         "key": "IDMT-1",
         "fields": {
@@ -86,13 +86,13 @@ def test_ensure_value_stream_labels_does_not_fallback_to_themes() -> None:
 
     ensure_value_stream_labels(ticket_data)
 
-    assert "value_stream_names" not in ticket_data
-    assert "value_stream_ids" not in ticket_data
+    assert ticket_data["value_stream_names"] == ["Issue Payment"]
+    assert ticket_data["value_stream_ids"] == ["GROUP-1"]
+    assert ticket_data["official_label_source"] == "jira_implemented_by_group_links"
 
 
 def test_summary_aggregate_loads_and_replaces_by_ticket_id() -> None:
-    tmp_dir = Path("pytest-cache-files-ingest-job-test")
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir = Path(f"pytest-cache-files-ingest-job-test-{uuid.uuid4().hex}")
     tmp_dir.mkdir()
     try:
         aggregate = tmp_dir / "summaries.json"

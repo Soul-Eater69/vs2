@@ -1,6 +1,7 @@
 from pathlib import Path
 import shutil
 import sys
+import uuid
 
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
@@ -25,8 +26,7 @@ def test_compute_metrics_reports_ticket_level_precision_recall() -> None:
 
 
 def test_discover_items_samples_matching_idea_cards_with_ground_truth() -> None:
-    tmp_dir = Path("pytest-cache-files-rag-eval-test")
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir = Path(f"pytest-cache-files-rag-eval-test-{uuid.uuid4().hex}")
     tmp_dir.mkdir()
     try:
         (tmp_dir / "IDMT-1.txt").write_text("one", encoding="utf-8")
@@ -54,8 +54,7 @@ def test_discover_items_samples_matching_idea_cards_with_ground_truth() -> None:
 
 
 def test_discover_items_skips_single_label_tickets_by_default() -> None:
-    tmp_dir = Path("pytest-cache-files-rag-eval-min-truth-test")
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir = Path(f"pytest-cache-files-rag-eval-min-truth-test-{uuid.uuid4().hex}")
     tmp_dir.mkdir()
     try:
         (tmp_dir / "IDMT-1.txt").write_text("one", encoding="utf-8")

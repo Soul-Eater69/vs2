@@ -35,28 +35,45 @@ def resolve_value_streams(
     issuelinks: List[Dict[str, Any]],
     llm_client: Any | None = None,
 ) -> Dict[str, Any]:
-    """Resolve canonical value stream names from classified value-stream links.
+    """Resolve canonical value stream names from Jira issue-link evidence.
 
     Returns dict with keys: value_stream_names, value_stream_ids,
     value_stream_statuses, value_stream_label_source.
-    Linked themes are no longer used as a value-stream fallback.
+
+    Official Jira labels can arrive either as explicit value-stream links or as
+    implementation-style GROUP/THEME links whose summaries contain approved
+    value-stream names.
     """
     try:
         from .link_classification import classify_links
-        from .value_stream_mapping import resolve_value_stream_mapping
+        from .value_stream_mapping import (
+            merge_value_stream_mappings,
+            resolve_implementation_theme_value_streams,
+            resolve_value_stream_mapping,
+        )
 
         classified_links = classify_links(issuelinks)
-        vs_mapping = resolve_value_stream_mapping(
+        explicit_vs_mapping = resolve_value_stream_mapping(
             {},
             classified_links,
             llm_client=llm_client,
         )
+        implemented_theme_mapping = resolve_implementation_theme_value_streams(
+            themes,
+            llm_client=llm_client,
+        )
+        vs_mapping = merge_value_stream_mappings(
+            explicit_vs_mapping,
+            implemented_theme_mapping,
+        )
+        label_source = str(vs_mapping.get("label_source") or "jira_issuelinks")
         return {
             "value_stream_names": list(vs_mapping.get("vs_names") or []),
             "value_stream_ids": list(vs_mapping.get("vs_ids") or []),
             "value_stream_statuses": list(vs_mapping.get("vs_statuses") or []),
             "linked_value_streams": list(vs_mapping.get("linked_value_streams") or []),
-            "value_stream_label_source": str(vs_mapping.get("label_source") or "jira_issuelinks"),
+            "official_label_source": label_source,
+            "value_stream_label_source": label_source,
         }
     except Exception as exc:
         logger.warning("Value-stream resolution failed; returning no fallback labels: %s", exc)
@@ -65,6 +82,7 @@ def resolve_value_streams(
             "value_stream_ids": [],
             "value_stream_statuses": [],
             "linked_value_streams": [],
+            "official_label_source": "jira_resolution_failed",
             "value_stream_label_source": "jira_resolution_failed",
         }
 

@@ -238,41 +238,43 @@ async def ingest_one_ticket(
 
 
 def ensure_value_stream_labels(ticket_data: dict, *, llm_client: Any = None) -> None:
-    """Patch missing labels from verified Jira value-stream issue links only."""
+    """Patch missing labels from verified Jira issue-link value-stream evidence."""
     if ticket_data.get("value_stream_names") or ticket_data.get("value_stream_ids"):
         return
 
     fields = ticket_data.get("fields") or {}
     issuelinks = fields.get("issuelinks") or []
     try:
-        from vs_app.modules.ingestion.value_stream_labels.link_classification import classify_links
-        from vs_app.modules.ingestion.value_stream_labels.value_stream_mapping import (
-            resolve_value_stream_mapping,
+        from vs_app.modules.ingestion.value_stream_labels.theme_extraction import (
+            extract_themes,
+            resolve_value_streams,
         )
     except Exception as exc:
         logger.warning("Value-stream mapping helpers unavailable: %s", exc)
         return
 
-    mapping = resolve_value_stream_mapping(
-        ticket_data,
-        classify_links(issuelinks),
+    mapping = resolve_value_streams(
+        extract_themes(issuelinks),
+        issuelinks,
         llm_client=llm_client,
     )
-    names = list(mapping.get("vs_names") or [])
-    ids = list(mapping.get("vs_ids") or [])
+    names = list(mapping.get("value_stream_names") or [])
+    ids = list(mapping.get("value_stream_ids") or [])
     if not names and not ids:
         logger.warning(
-            "%s has no resolvable value-stream issue links",
+            "%s has no resolvable Jira value-stream labels",
             ticket_data.get("key") or "<unknown>",
         )
         return
 
     ticket_data["value_stream_names"] = names
     ticket_data["value_stream_ids"] = ids
-    ticket_data["value_stream_statuses"] = list(mapping.get("vs_statuses") or [])
+    ticket_data["value_stream_statuses"] = list(mapping.get("value_stream_statuses") or [])
     ticket_data["linked_value_streams"] = list(mapping.get("linked_value_streams") or [])
-    ticket_data["value_stream_label_source"] = str(
-        mapping.get("label_source") or "jira_issuelinks"
+    ticket_data["official_label_source"] = str(
+        mapping.get("official_label_source")
+        or mapping.get("value_stream_label_source")
+        or "none"
     )
 
 

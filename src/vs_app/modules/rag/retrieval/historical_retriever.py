@@ -64,7 +64,10 @@ def retrieve_historical_support(
             "value_stream_ids": meta.get("value_stream_ids", []),
             "direct_vs_names": meta.get("direct_vs_names", []),
             "implied_vs_names": meta.get("implied_vs_names", []),
-            "label_source": meta.get("label_source", ""),
+            "official_label_source": meta.get(
+                "official_label_source",
+                meta.get("label_source", ""),
+            ),
             "direct_functions_canonical": meta.get("direct_functions_canonical", []),
             "implied_functions_canonical": meta.get("implied_functions_canonical", []),
         })
@@ -207,7 +210,9 @@ def _extract_hit_value_stream_support(hit: dict) -> List[dict]:
     classification but still has official Jira value_stream_names, contribute
     those labels as official_unclassified support.
     """
-    label_source = str(hit.get("label_source") or "").strip()
+    label_source = str(
+        hit.get("official_label_source") or hit.get("label_source") or ""
+    ).strip()
     direct_names = _dedupe_text_list(hit.get("direct_vs_names") or [])
     direct_set = {name.lower() for name in direct_names}
     implied_names = [

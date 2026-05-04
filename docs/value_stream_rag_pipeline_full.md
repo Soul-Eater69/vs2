@@ -1,1260 +1,752 @@
-# Value Stream Historical RAG Pipeline
+# Client-Ready Value Stream Ingestion + RAG Architecture
 
-This document explains the full value-stream RAG flow end to end: retrieval, historical FAISS support, merge, LLM selection, finalization, limits, offsets, scoring formulas, and the reason behind the current heuristic math.
+## 1. Executive Summary
 
-The short version: the pipeline does not ask the LLM to classify from scratch. It first builds a bounded candidate set from semantic retrieval and historical ticket retrieval, merges those signals by value-stream name, protects recall-heavy lanes, then asks the LLM to choose from real candidates only.
+This architecture predicts **business value streams** for Jira idea cards or initiative documents using a controlled Retrieval-Augmented Generation, or RAG, workflow.
 
-## Key Files
+The system is designed for a practical business problem: idea cards often describe work in inconsistent language, while the value stream taxonomy is fixed and structured. A simple keyword search misses implied business impact, while a pure LLM classifier can over-select or invent labels.
 
-| Area | File |
-| --- | --- |
-| Streaming API route | `src/vs_app/api/routes/rag.py` |
-| Non-streaming and batch pipeline | `src/vs_app/modules/rag/pipeline.py` |
-| Semantic VS retrieval | `src/vs_app/modules/rag/retrieval/semantic_retriever.py` |
-| Historical FAISS retrieval | `src/vs_app/modules/rag/retrieval/historical_retriever.py` |
-| Candidate merge and ranking | `src/vs_app/modules/rag/augmentation/candidate_merger.py` |
-| Prompt context construction | `src/vs_app/modules/rag/augmentation/prompt_context.py` |
-| LLM finalizer and rescue | `src/vs_app/modules/rag/augmentation/finalizer.py` |
-| LLM output sanitizer | `src/vs_app/modules/rag/ranking/reranker.py` |
-| Direct selection prompt | `prompt_yaml/selection.yaml` |
-| Historical gap prompt | `prompt_yaml/historical_gap_selection.yaml` |
-| Batch eval script | `scripts/evaluate_rag_batch.py` |
+The proposed solution combines three signals:
 
-## One Picture
+1. **Approved value stream taxonomy** — the official list of value streams the system is allowed to select.
+2. **Historical Jira evidence** — previous tickets and their known value-stream relationships.
+3. **LLM adjudication** — a bounded decision step where the LLM selects only from retrieved candidates.
+
+The important design principle is:
+
+```text
+The LLM does not create value streams.
+The LLM only chooses from value streams already retrieved from approved taxonomy and historical evidence.
+```
+
+This gives the client an explainable, auditable, and tunable system instead of a black-box classification model.
+
+---
+
+## 2. Business Goal
+
+The goal is to help business and technology teams quickly identify which value streams are impacted by a new idea card, initiative, or Jira ticket.
+
+The system should support:
+
+- faster triage of incoming ideas,
+- better consistency in value-stream tagging,
+- reuse of historical Jira knowledge,
+- explainable recommendations with supporting evidence,
+- safer automation without relying on free-form LLM guesses.
+
+---
+
+## 3. Why This Is Needed
+
+Value-stream prediction is difficult because idea cards may not directly mention every impacted stream.
+
+Example:
+
+```text
+An idea card discusses member billing communication and inquiry resolution.
+```
+
+A pure semantic search may find:
+
+```text
+Resolve Request-Inquiry
+Manage Member Care
+```
+
+But similar historical tickets may show that this type of work also often impacts:
+
+```text
+Manage Invoice and Payment Receipt
+```
+
+That downstream value stream may not appear directly in the new idea card text, but historical patterns can make it defensible.
+
+This architecture is built to capture both:
+
+```text
+Direct match from current idea card
++ implied match from similar historical work
+```
+
+---
+
+## 4. Architecture At A Glance
 
 ```mermaid
-flowchart TD
-    A[Idea card text or ticket ID] --> B[Clean raw text]
-    A --> C[Condense idea card for prompt and historical search]
-    B --> D[Semantic value-stream retrieval]
-    C --> E[Historical FAISS ticket retrieval]
-    E --> F[Convert ticket hits to value-stream support]
-    D --> G[Merge semantic and historical rows by VS name]
-    F --> G
-    G --> H[Compute bucket, lane, historical strength, ranking score]
-    H --> I{Candidate triage}
-    I -->|Very strong| J[Auto-selected]
-    I -->|Review-worthy| K[LLM candidate window]
-    I -->|Weak or over cap| L[Dropped before LLM]
-    K --> M[Split direct vs historical-only]
-    M --> N[Direct LLM pass]
-    M --> O[Historical gap LLM pass]
-    N --> P[Sanitize selections]
-    O --> P
-    J --> Q[Finalizer]
-    P --> Q
-    Q --> R[Rescue confirmed merged misses]
-    R --> S[Rescue historical gap-fill misses]
-    S --> T[Dedupe final selected value streams]
+flowchart LR
+    A[New idea card or Jira ticket] --> B[Clean and summarize query]
+    B --> C[Search approved value stream taxonomy]
+    B --> D[Search similar historical tickets]
+    D --> E[Convert historical tickets into value-stream support]
+    C --> F[Merge candidate value streams]
+    E --> F
+    F --> G[Score and group candidates]
+    G --> H[Auto-select very strong candidates]
+    G --> I[Send bounded candidate set to LLM]
+    I --> J[Sanitize LLM selections]
+    H --> K[Final selected value streams]
+    J --> K
+    K --> L[Reasons + supporting historical tickets]
 ```
 
-## Request Inputs
-
-The UI calls either:
-
-- `POST /rag/value-streams/stream`
-- `POST /rag/value-streams`
-
-Important inputs:
-
-| Input | Meaning |
-| --- | --- |
-| `ticket_id` | Jira/idea-card ID such as `IDMT-19761`. Used for display, source-ticket exclusion, and ground-truth comparison. |
-| `idea_card_text` | Uploaded or extracted idea-card text. This becomes the query. |
-| `top_k_value_streams` | Semantic VS retrieval size from the UI. |
-| `top_k_historical` | Historical RAG candidate slider from the UI. |
-| `exclude_source_ticket_from_historical` | Leave-one-out toggle. When on, the current ticket is removed from historical FAISS hits. |
-| `use_llm_finalizer` | Whether final selection should use LLM review. |
-
-When uploaded text and a selected ticket ID both exist, the text is the query, but the ticket ID still controls source exclusion and comparison.
-
-## Step 1: Query Preparation
-
-The pipeline prepares two query forms:
-
-| Query | Source | Used For |
-| --- | --- | --- |
-| `cleaned_query` | `clean_ppt_text(query)` | Semantic VS retrieval |
-| `query_for_prompt` | `condense_idea_card(query, max_chars=3500)` | Historical FAISS retrieval and LLM prompts |
-
-The non-streaming path runs condensation and semantic retrieval in parallel:
-
-```python
-with ThreadPoolExecutor(max_workers=2):
-    condense_idea_card(...)
-    retrieve_semantic_candidates(...)
-```
-
-Why this exists:
-
-- Semantic retrieval benefits from cleaned but still rich text.
-- LLM prompts and historical retrieval work better with a condensed business summary.
-- Parallelism hides part of the condensation latency.
-
-## Step 2: Retrieval Limits
-
-The UI sends a requested candidate count. In the code this arrives as `fetch_count`. Before the pipeline calls any retriever, that one number is turned into three separate limits:
-
-```python
-top_k = min(max(12, fetch_count), 50)
-max_llm_candidates = min(max(top_k + 15, 40), 50)
-historical_max_ticket_hits = min(max(12, fetch_count), 40)
-```
-
-These three values are used in different places:
-
-| Value | Used By | What It Controls |
-| --- | --- | --- |
-| `top_k` | `retrieve_semantic_candidates(..., top_k=top_k)` | How many direct semantic value-stream candidates come back from the value-stream index. |
-| `historical_max_ticket_hits` | `retrieve_historical_support(..., max_ticket_hits=historical_max_ticket_hits)` | How many similar historical tickets are kept from FAISS before they are converted into value-stream support. |
-| `max_llm_candidates` | `merge_candidate_sources(..., max_llm_candidates=max_llm_candidates)` | How many merged value-stream candidates are allowed to reach the final LLM review step. |
-
-The important distinction:
+### One-line explanation
 
 ```text
-top_k controls semantic value streams.
-historical_max_ticket_hits controls historical tickets.
-max_llm_candidates controls merged value-stream rows after semantic and historical evidence are combined.
+The system first finds possible value streams, then uses historical evidence and an LLM to choose the most defensible ones.
 ```
 
-So `max_llm_candidates = 45` does not mean 45 tickets are retrieved. It means that after semantic value streams and historical ticket-derived value streams are merged, up to 45 unique value-stream candidates can be sent to the LLM.
+---
 
-### Why Minimum 12
+## 5. System Components
 
-`12` prevents tiny candidate windows from starving the LLM. Many real tickets have more than a handful of plausible value streams, and early experiments showed that low windows caused recall misses before the LLM had a chance.
+| Component                     | Purpose                                                      | Output                                |
+| ----------------------------- | ------------------------------------------------------------ | ------------------------------------- |
+| Idea card ingestion           | Reads Jira ticket text and supporting documents              | Clean consolidated text               |
+| Value stream label resolution | Maps Jira-linked value stream names to the approved taxonomy | Canonical value-stream names          |
+| Direct / implied classifier   | Marks known historical labels as direct or implied           | `direct_vs_names`, `implied_vs_names` |
+| Historical summary index      | Stores historical ticket summaries and value-stream metadata | Searchable historical precedent       |
+| Value stream taxonomy index   | Stores approved value stream names and descriptions          | Searchable official taxonomy          |
+| Candidate merger              | Combines semantic and historical signals                     | Ranked candidate set                  |
+| LLM selector                  | Reviews only retrieved candidates                            | Selected value streams with reasons   |
+| Finalizer                     | Sanitizes, dedupes, and applies evidence safeguards          | Final output                          |
 
-### Why Maximum 50
+---
 
-There are only about 50 possible predefined value streams in the taxonomy. Asking for more than 50 semantic value-stream rows does not add new labels. It mostly adds duplicate/noisy work.
+## 6. Data Architecture
 
-### Why `top_k + 15`
+The solution uses two separate indexes.
 
-Semantic retrieval and historical retrieval are merged later. A ticket may ask for 30 value streams from the UI, but after historical candidates are merged in, useful cross-confirmed rows can land below rank 30. The `+15` offset gives the merged list headroom so candidates found by both semantic and historical signals are not cut too early.
+### 6.1 Value Stream Taxonomy Index
 
-### Why Minimum LLM Window 40
+This index contains the approved list of value streams.
 
-For broad tickets, the final candidate list can easily contain:
-
-- 20 to 30 confirmed candidates,
-- 10 to 15 historical-only candidates,
-- a few semantic-only candidates.
-
-An LLM window below 40 repeatedly caused `DROPPED BEFORE LLM / llm_candidate_cap` misses in the UI.
-
-### Why Historical Ticket Hits Cap 40
-
-Historical FAISS retrieves prior tickets, not value streams. More tickets means more labels, more broad support, and more prompt noise. `40` is enough to find repeated patterns while limiting broad-ticket contamination.
-
-### Limit Examples
-
-| UI fetch count | Semantic `top_k` | Historical hits | LLM candidate cap |
-| ---: | ---: | ---: | ---: |
-| 5 | 12 | 12 | 40 |
-| 12 | 12 | 12 | 40 |
-| 20 | 20 | 20 | 40 |
-| 30 | 30 | 30 | 45 |
-| 40 | 40 | 40 | 50 |
-| 50 | 50 | 40 | 50 |
-| 75 | 50 | 40 | 50 |
-
-Example with `fetch_count = 30`:
+It answers:
 
 ```text
-top_k = 30
-historical_max_ticket_hits = 30
-max_llm_candidates = 45
+Which official value streams does the current idea card directly resemble?
 ```
 
-The run does this:
-
-1. Retrieve up to 30 semantic value-stream candidates from the value-stream index.
-2. Retrieve up to 30 historical FAISS ticket hits.
-3. Convert those historical tickets into value-stream support rows.
-4. Merge semantic and historical value-stream rows by name.
-5. Allow up to 45 merged value-stream rows into the LLM candidate window.
-
-## Step 3: Semantic Value-Stream Retrieval
-
-Semantic retrieval searches the value-stream index directly from the current idea card.
-
-Typical candidate fields:
+Example record:
 
 ```json
 {
   "entity_id": "VS-123",
-  "entity_name": "Establish Product Offering",
-  "description": "The gathering of market attributes...",
-  "semantic_score": 1.72
+  "entity_name": "Manage Invoice and Payment Receipt",
+  "description": "Business activities related to billing, invoice handling, payment receipt, reconciliation, and related stakeholder workflows.",
+  "node_type": "ValueStream"
 }
 ```
 
-This is direct evidence. It answers:
+### 6.2 Historical Ticket Summary Index
+
+This index contains historical Jira tickets, summarized and enriched with known value-stream metadata.
+
+It answers:
 
 ```text
-Which value streams does the current idea card itself look like?
+When previous tickets looked similar to this one, which value streams were attached?
 ```
 
-Semantic retrieval does not know historical ticket patterns.
-
-## Step 4: Historical FAISS Retrieval
-
-Historical FAISS searches prior idea-card summaries. It returns similar tickets, not value streams directly.
-
-Each hit carries metadata:
+Example record:
 
 ```json
 {
   "ticket_id": "IDMT-8199",
-  "best_score": 0.696,
-  "title": "...",
-  "summary_preview": "...",
+  "summary_text": "Improves member and provider inquiry handling across billing and care workflows.",
+  "business_problem": "Manual resolution of billing-related inquiries causes delays.",
+  "systems_and_products": ["Billing", "Member Care"],
   "direct_vs_names": ["Resolve Request-Inquiry"],
-  "implied_vs_names": ["Manage Member Care"],
+  "implied_vs_names": ["Manage Invoice and Payment Receipt"],
   "label_source": "jira_issuelinks"
 }
 ```
 
-This is precedent evidence. It answers:
+### Why two indexes?
+
+| Index                 | Why separate?                                              |
+| --------------------- | ---------------------------------------------------------- |
+| Value stream taxonomy | Keeps predictions restricted to approved labels.           |
+| Historical tickets    | Captures precedent and implied downstream business impact. |
+
+Keeping them separate makes the system easier to debug and explain.
+
+---
+
+## 7. Ingestion Flow
+
+Ingestion prepares historical data so RAG can use it later.
+
+This document intentionally avoids low-level ingestion internals. The main client-facing idea is that ingestion creates trusted historical evidence.
+
+```mermaid
+flowchart TD
+    A[Jira ticket + attachments] --> B[Extract business text]
+    A --> C[Read Jira issue links]
+    C --> D[Identify value-stream links]
+    D --> E[Map to approved value stream taxonomy]
+    B --> F[Create structured ticket summary]
+    E --> G[Classify known labels as direct or implied]
+    F --> H[Historical summary document]
+    G --> H
+    H --> I[Historical summary index]
+```
+
+### Ingestion rules
+
+| Rule                                                              | Reason                                                        |
+| ----------------------------------------------------------------- | ------------------------------------------------------------- |
+| Use Jira value-stream links as the historical label source.       | Keeps evidence grounded in client data.                       |
+| Map labels to the approved taxonomy.                              | Prevents duplicate or misspelled labels.                      |
+| Do not invent historical labels when no value-stream link exists. | Avoids fake ground truth.                                     |
+| Classify only known labels as direct or implied.                  | Keeps ingestion controlled and auditable.                     |
+| Store direct/implied labels in the historical index.              | RAG can aggregate evidence without reclassifying old tickets. |
+
+---
+
+## 8. RAG Prediction Flow
+
+At prediction time, the system takes a new idea card and turns it into a controlled set of value-stream recommendations.
+
+The flow below is intentionally shown as a **flowchart** instead of a sequence diagram, because this is easier for a client audience to follow. It shows the decision path from raw input to final selected value streams.
+
+```mermaid
+flowchart TD
+    A[New idea card text or Jira ticket ID] --> B[Clean raw business text]
+    A --> C[Condense idea card into short business summary]
+
+    B --> D[Semantic retrieval over approved value-stream taxonomy]
+    C --> E[Historical retrieval over similar prior Jira tickets]
+
+    E --> F[Convert historical ticket hits into value-stream support]
+
+    D --> G[Merge candidates by value-stream name]
+    F --> G
+
+    G --> H[Assign source bucket and candidate lane]
+    H --> I[Compute evidence and ranking score]
+
+    I --> J{Candidate triage}
+    J -->|Very strong evidence| K[Auto-select candidate]
+    J -->|Review-worthy evidence| L[Send to bounded LLM candidate window]
+    J -->|Weak evidence or over cap| M[Drop before LLM]
+
+    L --> N{Candidate lane}
+    N -->|Confirmed direct or semantic direct| O[Direct LLM selection pass]
+    N -->|Historical recall| P[Historical gap selection pass]
+
+    O --> Q[Sanitize LLM selections]
+    P --> Q
+    K --> R[Finalizer]
+    Q --> R
+
+    R --> S[Recover very strong missed candidates]
+    S --> T[Limit historical-only gap-fill additions]
+    T --> U[Dedupe by value-stream name]
+    U --> V[Final value-stream recommendations with reasons and evidence]
+```
+
+### How to read this flow
+
+| Stage                | What happens                                                                                             | Why it matters                                                           |
+| -------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Query preparation    | The input is cleaned for search and condensed for prompts.                                               | Keeps retrieval focused and reduces prompt noise.                        |
+| Semantic retrieval   | The idea card is matched against approved value-stream names and descriptions.                           | Finds direct business alignment from the current idea card.              |
+| Historical retrieval | The same idea card is matched against historical Jira ticket summaries.                                  | Finds precedent and downstream patterns that may not be directly stated. |
+| Candidate merge      | Semantic and historical evidence are combined by value-stream name.                                      | Prevents duplicate candidates and shows whether evidence agrees.         |
+| Candidate triage     | Strong candidates can be auto-selected; plausible candidates go to the LLM; weak candidates are dropped. | Controls cost, noise, and over-selection.                                |
+| LLM selection        | The LLM selects only from the bounded candidate list.                                                    | Gives reasoning without allowing free-form label creation.               |
+| Finalizer            | The output is sanitized, deduped, and checked for evidence quality.                                      | Produces a governed recommendation list.                                 |
+
+### The two retrieval paths
+
+| Path                        | What it finds                                                    | Example                                                        |
+| --------------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------- |
+| Semantic taxonomy retrieval | Approved value streams that directly match the current idea card | “Resolve Request-Inquiry” from inquiry-related wording         |
+| Historical ticket retrieval | Prior tickets with similar business patterns                     | Past billing/inquiry tickets that also touched payment receipt |
+
+### Why both paths are needed
 
 ```text
-When prior tickets looked like this one, which value streams were attached?
+Semantic retrieval answers: What does this idea card directly look like?
+Historical retrieval answers: What did similar work impact in the past?
+Merged RAG answers: Which approved value streams are defensible using both current text and historical precedent?
 ```
 
-## Source Ticket Exclusion
+## 9. Candidate Merge Model
 
-The UI toggle `Exclude source ticket` removes the current ticket from historical FAISS hits.
+After retrieval, the system merges candidates by value-stream name.
 
-This matters for testing. If `IDMT-19761` searches the historical index and the same `IDMT-19761` is allowed, the pipeline can see its own labels. That inflates recall and hides whether the system generalizes.
-
-When exclusions are active:
-
-```python
-exclusion_backfill = len(excluded_ticket_ids)
-fetch_k = max_ticket_hits + exclusion_backfill
+```mermaid
+flowchart LR
+    A[Semantic candidate from taxonomy] --> C[Normalize value-stream name]
+    B[Historical support from prior tickets] --> C
+    C --> D[Merged candidate]
+    D --> E[Semantic signal]
+    D --> F[Historical signal]
+    D --> G[Candidate lane]
+    D --> H[Evidence score]
 ```
 
-In normal UI testing there is usually exactly one excluded ticket: the selected source ticket.
+### Candidate lanes
 
-So with one excluded ticket:
+| Lane              | Source pattern                                        | Interpretation                          |
+| ----------------- | ----------------------------------------------------- | --------------------------------------- |
+| Confirmed direct  | Found by both taxonomy search and historical evidence | Highest confidence lane                 |
+| Semantic direct   | Found only from current idea-card text                | Direct but not historically confirmed   |
+| Historical recall | Found only from similar past tickets                  | Useful for implied or downstream impact |
 
-```python
-len(excluded_ticket_ids) = 1
-exclusion_backfill = 1
-fetch_k = max_ticket_hits + 1
-```
+This lane model is important because not all candidates should be treated equally.
 
-That means the pipeline asks FAISS for one extra raw result, then filters out the source ticket, then keeps only the requested number of non-excluded hits.
+---
 
-### Without Source-Ticket Exclusion
+## 10. Thresholds And Defaults
 
-If `fetch_count = 30`:
+The system uses practical thresholds to control recall, precision, and cost.
+
+These are not meant to be “perfect math.” They are explainable defaults that can be tuned based on evaluation.
+
+### 10.1 Retrieval defaults
+
+| Setting                        | Recommended MVP default | Reason                                           |
+| ------------------------------ | ----------------------: | ------------------------------------------------ |
+| Candidate request size         |                    `30` | Balanced recall and cost                         |
+| Minimum semantic candidates    |                    `12` | Avoids starving broad tickets                    |
+| Maximum semantic candidates    |                    `50` | Roughly matches the taxonomy size                |
+| Maximum historical ticket hits |                    `40` | Prevents too much historical noise               |
+| LLM candidate window           |                 `40–50` | Gives the LLM enough choices without flooding it |
+
+With a request size of `30`, the system uses approximately:
 
 ```text
-historical_max_ticket_hits = min(max(12, 30), 40) = 30
-excluded_ticket_ids = []
-exclusion_backfill = 0
-fetch_k = 30
+30 semantic value-stream candidates
+30 historical ticket hits
+45 merged candidates allowed into LLM review
 ```
 
-Flow:
+### 10.2 Auto-selection defaults
+
+Auto-selection should happen only when evidence is very strong.
+
+| Auto-select scenario            | Simplified default                                                                    | Why                                               |
+| ------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| Semantic + historical agreement | High semantic score, strong historical similarity, at least 4 supporting observations | Safest case because two independent signals agree |
+| Historical direct consensus     | Multiple direct historical labels, strong best score, strong average score            | Used when history is very consistent              |
+| Historical implied consensus    | Many repeated implied supports, strong average evidence                               | Used carefully for downstream impact              |
+
+### 10.3 LLM admission defaults
+
+Candidates that are not auto-selected may still go to the LLM.
+
+| Lane              | Admission approach                                               |
+| ----------------- | ---------------------------------------------------------------- |
+| Confirmed direct  | Protect and send to LLM if not auto-selected                     |
+| Semantic direct   | Send if semantic score is reasonably strong                      |
+| Historical recall | Send only if repeated or high-quality historical evidence exists |
+
+### 10.4 LLM candidate lane quotas
+
+The LLM window is divided to protect the most useful lanes.
+
+| Lane              | Default share | Max candidates |
+| ----------------- | ------------: | -------------: |
+| Confirmed direct  |           55% |             32 |
+| Historical recall |           30% |             18 |
+| Semantic direct   |     Remaining |      Remaining |
+
+For a 50-candidate LLM window:
+
+| Lane              | Approximate candidates |
+| ----------------- | ---------------------: |
+| Confirmed direct  |                     28 |
+| Historical recall |                     15 |
+| Semantic direct   |                      7 |
+
+Why this works:
+
+- confirmed candidates are safest,
+- historical candidates improve recall,
+- semantic-only candidates remain available but do not crowd out stronger evidence.
+
+---
+
+## 11. LLM Selection Strategy
+
+The LLM runs in a bounded mode.
+
+It receives:
 
 ```text
-Ask FAISS for 30 raw ticket hits
-Keep up to 30 ticket hits
-Convert those 30 tickets into value-stream support
+idea-card summary
++ retrieved candidate value streams
++ short evidence snippets
 ```
 
-If the source ticket is the top FAISS result, it stays in those 30 hits.
+It does not receive permission to create new value streams.
 
-### With Source-Ticket Exclusion
+```mermaid
+flowchart TD
+    A[Candidate set] --> B{Candidate lane}
+    B -->|Confirmed direct| C[Direct selection pass]
+    B -->|Semantic direct| C
+    B -->|Historical recall| D[Historical gap pass]
+    C --> E[Sanitize selections]
+    D --> E
+    E --> F[Final value streams]
+```
 
-If `fetch_count = 30` and the selected ticket is `IDMT-19761`:
+### Direct selection pass
+
+Used for candidates that have direct evidence from the current idea card.
+
+Default selection limits:
 
 ```text
-historical_max_ticket_hits = 30
-excluded_ticket_ids = ["IDMT-19761"]
-exclusion_backfill = 1
-fetch_k = 30 + 1 = 31
+Minimum: 4 when enough plausible candidates exist
+Maximum: 22
 ```
 
-Flow:
+### Historical gap pass
+
+Used for candidates supported only by historical precedent.
+
+Default selection limits:
 
 ```text
-Ask FAISS for 31 raw ticket hits
-Drop any hit whose ticket_id is IDMT-19761
-Keep the first 30 non-excluded ticket hits
-Convert those 30 tickets into value-stream support
+Minimum: 0
+Maximum: 12
 ```
 
-So the backfill does not increase the final number of historical ticket hits. It only increases the temporary FAISS request size by the number of excluded tickets so the pipeline can still end with about 30 usable non-source hits after removing the source ticket.
+This allows the model to reject all historical-only candidates if the analog evidence is weak.
 
-### Why Backfill Exists
+---
 
-If the self-ticket is removed, the FAISS result list now has a hole. Backfill fetches extra neighbors so the pipeline can still return the requested number of non-excluded historical tickets.
+## 12. Output Safeguards
 
-### Why `len(excluded_ticket_ids)`
+The finalizer applies guardrails before returning the recommendation.
 
-For normal UI use, only one ticket is excluded and the historical index is built from summaries, so a ticket should appear at most once. Asking for one extra result is enough to replace that one removed source ticket.
+```mermaid
+flowchart TD
+    A[Auto-selected candidates] --> D[Merge selections]
+    B[LLM selections] --> C[Sanitize against candidate set]
+    C --> D
+    D --> E[Recover very strong missed candidates]
+    E --> F[Limit historical gap-fill recoveries]
+    F --> G[Dedupe by value-stream name]
+    G --> H[Final output]
+```
 
-For batch or future multi-ticket exclusions, the extra request size scales one-for-one with the number of removed IDs.
+### Key safeguards
 
-## Step 5: Convert FAISS Hits To Value-Stream Support
+| Safeguard                   | Purpose                                                        |
+| --------------------------- | -------------------------------------------------------------- |
+| Candidate-set sanitization  | Removes hallucinated or renamed labels                         |
+| Dedupe by value-stream name | Prevents duplicates from semantic and historical paths         |
+| Historical gap cap          | Prevents historical-only candidates from over-expanding output |
+| Evidence-based rescue       | Recovers very strong candidates the LLM may miss               |
+| Supporting ticket IDs       | Makes recommendations traceable                                |
 
-Historical retrieval turns ticket-level hits into value-stream-level support.
+---
 
-Important: direct vs implied is already decided during ingestion.
+## 13. Example Walkthrough
 
-The FAISS summary index stores that result as metadata on each summary document. At RAG time, the historical retriever does not re-classify direct vs implied. It reads the stored metadata and aggregates it.
+### Input
 
-In the current generated data, the value-stream labels are expected to come from Jira issue links and already include direct/implied splits:
+```text
+Idea card:
+Improve provider and member billing communication, payment receipt visibility,
+and inquiry resolution across member care workflows.
+
+Recommended configuration:
+fetch_count = 30
+source-ticket exclusion = enabled for evaluation
+LLM finalizer = enabled
+```
+
+### Step 1: Semantic taxonomy retrieval
+
+The value stream taxonomy search may return:
+
+| Candidate                          | Signal                               |
+| ---------------------------------- | ------------------------------------ |
+| Resolve Request-Inquiry            | Direct inquiry language              |
+| Manage Member Care                 | Member care workflow language        |
+| Manage Invoice and Payment Receipt | Billing and payment receipt language |
+
+### Step 2: Historical retrieval
+
+Similar historical tickets may show repeated support:
+
+| Historical pattern                    | Supported value stream             |
+| ------------------------------------- | ---------------------------------- |
+| Prior billing inquiry tickets         | Resolve Request-Inquiry            |
+| Prior member operations tickets       | Manage Member Care                 |
+| Prior billing/payment receipt tickets | Manage Invoice and Payment Receipt |
+
+### Step 3: Candidate merge
+
+| Value stream                         | Semantic signal | Historical signal | Lane              |
+| ------------------------------------ | --------------- | ----------------- | ----------------- |
+| Resolve Request-Inquiry              | Yes             | Yes               | Confirmed direct  |
+| Manage Member Care                   | Yes             | Yes               | Confirmed direct  |
+| Manage Invoice and Payment Receipt   | Yes             | Yes               | Confirmed direct  |
+| Downstream payment operations stream | No              | Yes               | Historical recall |
+
+### Step 4: Final recommendation
+
+Example output:
 
 ```json
 {
-  "ticket_id": "IDMT-8199",
-  "summary_preview": "...",
-  "direct_vs_names": ["Resolve Request-Inquiry"],
-  "implied_vs_names": ["Manage Member Care"],
-  "label_source": "jira_issuelinks"
+  "selected_value_streams": [
+    {
+      "entity_name": "Resolve Request-Inquiry",
+      "confidence": 0.86,
+      "reason": "The idea card impacts inquiry handling and resolution workflows for member and provider support.",
+      "supporting_ticket_ids": ["IDMT-8199", "IDMT-12001"]
+    },
+    {
+      "entity_name": "Manage Invoice and Payment Receipt",
+      "confidence": 0.78,
+      "reason": "The idea card references billing communication and payment receipt visibility, and similar historical tickets show recurring invoice/payment workflow impact.",
+      "supporting_ticket_ids": ["IDMT-8204", "IDMT-13118"]
+    }
+  ]
 }
 ```
 
-So the normal path is simple:
+---
+
+## 14. Explainability Model
+
+Each selected value stream should be explainable using three questions.
+
+| Question                              | Example answer                                                                         |
+| ------------------------------------- | -------------------------------------------------------------------------------------- |
+| Why was this value stream considered? | It was retrieved from the approved taxonomy or historical index.                       |
+| Why was it selected?                  | The idea card and/or similar historical tickets show a defensible business connection. |
+| What evidence supports it?            | Semantic match, historical support count, and supporting ticket IDs.                   |
+
+The client should be able to audit recommendations by tracing:
 
 ```text
-Ingestion resolves Jira issue-link labels.
-Ingestion writes direct_vs_names and implied_vs_names into FAISS summary metadata.
-Historical RAG reads those stored fields from FAISS hits.
-Historical RAG aggregates them into value-stream support rows.
+Final selected value stream
+-> candidate lane
+-> semantic or historical source
+-> supporting ticket IDs
+-> business reason
 ```
 
-More specifically, ingestion resolves value-stream issue links like this:
+---
+
+## 15. Evaluation Approach
+
+The recommended evaluation approach is leave-one-out testing.
 
 ```mermaid
 flowchart TD
-    A[Jira issuelinks] --> B[classify_links]
-    B --> C[Keep links whose type/category means value stream]
-    C --> D[Clean linked issue summary text]
-    D --> E[Try exact/canonical match against approved 50 VS names]
-    E -->|matched| F[Use approved canonical VS name]
-    E -->|not matched| G[Try fuzzy match against approved 50 VS names]
-    G -->|clear match| F
-    G -->|unresolved or ambiguous| H[LLM verifier]
-    H --> I[Send unresolved link text plus approved 50 VS list]
-    I -->|approved match| F
-    I -->|no safe match| J[Drop unresolved link]
-    F --> K[Resolved VS labels from Jira issue links]
+    A[Pick historical ticket with known labels] --> B[Use its text as new input]
+    B --> C[Exclude the same ticket from historical retrieval]
+    C --> D[Run RAG prediction]
+    D --> E[Compare predicted labels to known labels]
+    E --> F[Human review for defensible new labels]
 ```
 
-The LLM verifier is not asked to infer all value streams from the whole ticket. It only receives the unresolved Jira issue-link text and the approved value-stream list, then tries to map that linked issue text to one of the approved names.
+### Recommended metrics
 
-After the names are resolved, a separate ingestion step classifies each resolved value stream as:
+| Metric                          | Meaning                                                       |
+| ------------------------------- | ------------------------------------------------------------- |
+| Candidate recall before LLM     | Did retrieval find the correct value stream before selection? |
+| Final recall                    | Did the final output include the expected value stream?       |
+| Final precision                 | Are selected value streams defensible?                        |
+| Historical-only false positives | Is historical precedent introducing noise?                    |
+| Dropped-before-LLM count        | Are thresholds too strict?                                    |
+| Source-excluded recall          | Does the system generalize without seeing the same ticket?    |
+
+Important note:
 
 ```text
-direct
-implied
+Historical Jira labels may be incomplete.
+A selected value stream can be business-defensible even if it was missing from the old ticket labels.
 ```
 
-That classifier receives:
+This is why human review is recommended before treating every mismatch as a false positive.
+
+---
+
+## 16. Tuning Guide
+
+Tune slowly. Change one or two settings at a time.
+
+### If recall is low
+
+Symptoms:
 
 ```text
-raw/consolidated ticket text
-+ the resolved value-stream labels attached/fetched from the ticket
+Expected value streams are found in candidates but missing from final output.
+Historical-only implied streams are often missed.
 ```
 
-and asks the LLM to mark each supplied label as direct or implied. This step is classification of known labels, not discovery of new labels.
+Possible tuning:
 
-That direct/implied classification is what later becomes:
+| Adjustment                            | Safe direction            |
+| ------------------------------------- | ------------------------- |
+| Increase request size                 | `30 -> 40`                |
+| Increase historical quota             | `30% -> 35%`              |
+| Lower semantic LLM gate slightly      | small reduction only      |
+| Increase historical review candidates | keep final cap controlled |
+
+### If precision is low
+
+Symptoms:
 
 ```text
-direct_vs_names
-implied_vs_names
+Too many generic or weak downstream streams are selected.
+Historical-only candidates create false positives.
 ```
 
-in the FAISS summary metadata.
+Possible tuning:
 
-### What Happens If There Are No VS Issue Links
+| Adjustment                                  | Safe direction      |
+| ------------------------------------------- | ------------------- |
+| Reduce historical gap max                   | `12 -> 8`           |
+| Raise historical average-score requirements | small increase only |
+| Reduce historical gap rescue                | `4 -> 2`            |
+| Raise semantic-only gate                    | small increase only |
 
-There is no theme fallback in the current contract.
+### If latency is high
 
-Tickets should be ingested/evaluated only after verifying they have value-stream issue links. If a ticket has no resolvable VS issue links, ingestion leaves it unlabeled instead of trying to infer labels from themes.
-
-File: `src/vs_app/modules/ingestion/value_stream_labels/value_stream_mapping.py`
+Symptoms:
 
 ```text
-No value-stream issue links
-  -> no value_stream_names
-  -> no value_stream_ids
-  -> do not create theme-derived labels
+Results are acceptable but runtime is too slow.
 ```
 
-### Direct/Implied Classifier Requirement
+Possible tuning:
 
-File: `src/vs_app/modules/ingestion/summary/llm_summary_extractor.py`
+| Adjustment                              | Safe direction                  |
+| --------------------------------------- | ------------------------------- |
+| Lower request size                      | `30 -> 20`                      |
+| Reduce historical hits                  | `30 -> 20`                      |
+| Keep LLM candidate cap near lower bound | closer to `40`                  |
+| Use fewer rescue candidates             | reduce post-processing overhead |
 
-After ingestion has a list of resolved value-stream labels, it asks the LLM to classify those labels as direct or implied.
+---
 
-If the LLM is unavailable, the ticket text is empty, or the LLM does not return a classification for a supplied label, ingestion does not silently default that label to direct or implied.
+## 17. Why Not Use Pure Semantic Search?
+
+Pure semantic search is simpler, but it only compares the current idea card to value-stream descriptions.
+
+It can miss:
+
+- downstream workflows,
+- implied operational impact,
+- historical business patterns,
+- value streams that are rarely stated directly in idea cards.
+
+Historical RAG improves this by adding:
 
 ```text
-No direct/implied classification
-  -> no direct_vs_names / implied_vs_names for that label
-  -> the label does not contribute historical VS support later
+Similar prior ticket -> known historical value streams -> repeatable support evidence
 ```
 
-This keeps bad or incomplete ingestion visible instead of hiding it behind a fallback.
+---
 
-For each historical ticket hit during RAG:
+## 18. Why Not Train A Model Immediately?
 
-1. Prefer `direct_vs_names`.
-2. Add `implied_vs_names` that are not already direct.
+A supervised model can be useful later, but it is not the best first step if historical labels are incomplete or inconsistent.
 
-There is no RAG-time fallback from `value_stream_names` or `value_stream_labels` into direct/implied support. For the current index, the required fields are `direct_vs_names`, `implied_vs_names`, and `label_source = jira_issuelinks`.
-
-So when this document says "historical support is direct" or "historical support is implied", that is not a new decision made by the RAG query. It is the direct/implied label that was already stored during FAISS ingestion.
-
-### Per-Ticket Weight
-
-Each historical ticket gets total weight `1.0`, split across its value streams:
-
-```python
-per_ticket_weight = 1.0 / number_of_streams_on_ticket
-```
-
-Why:
-
-- A ticket tagged with 2 streams should give each stream meaningful support.
-- A ticket tagged with 12 streams should not give every stream the same power as a narrow direct ticket.
-- This prevents broad tickets from overpowering the merge simply because they list many labels.
-
-Example:
-
-| Historical Ticket | Streams On Ticket | Weight Per Stream |
-| --- | ---: | ---: |
-| `IDMT-1` | 2 | 0.500 |
-| `IDMT-2` | 5 | 0.200 |
-| `IDMT-3` | 10 | 0.100 |
-
-Support fields created per value stream:
-
-| Field | Meaning |
-| --- | --- |
-| `support_count` | Raw count of support observations. |
-| `direct_count` | Count of direct support observations. |
-| `implied_count` | Count of implied support observations. |
-| `weighted_support_count` | Sum of per-ticket weights. |
-| `weighted_direct_count` | Weighted direct support. |
-| `weighted_implied_count` | Weighted implied support. |
-| `best_support_score` | Highest FAISS score among supporting tickets. |
-| `avg_support_score` | Average FAISS score across observations. |
-| `supporting_ticket_ids` | Historical tickets behind this stream. |
-| `historical_reasons` | Short snippets used for prompts and UI reasoning. |
-
-## Step 6: Merge Semantic And Historical Sources
-
-The merger joins semantic candidates and historical support rows by normalized value-stream name:
+Current data characteristics suggest caution:
 
 ```text
-" Resolve   Request-Inquiry " -> "resolve request-inquiry"
+The dataset is relatively small.
+Some tickets have only one attached value stream.
+Many tickets may contain more business impact than their labels show.
 ```
 
-If both sources contain the same stream, one merged row is created.
+If a model is trained too early, it may learn incomplete labels as complete truth.
 
-```mermaid
-flowchart LR
-    A[Semantic candidate: Issue Payment] --> C[Normalize name]
-    B[Historical support: issue payment] --> C
-    C --> D[One merged row]
-    D --> E[from_semantic = true]
-    D --> F[from_historical = true]
-    D --> G[lane = confirmed_direct]
-```
-
-Buckets:
-
-| Bucket | Meaning |
-| --- | --- |
-| `semantic_plus_historical` | Both semantic and historical found the stream. |
-| `semantic_only` | Only semantic retrieval found it. |
-| `historical_only` | Only historical support found it. |
-
-Lanes:
-
-| Lane | Bucket Pattern | Meaning |
-| --- | --- | --- |
-| `confirmed_direct` | semantic plus historical | Safest lane. Two independent signals agree. |
-| `semantic_direct` | semantic only | Direct current-card evidence, no historical support. |
-| `historical_recall` | historical only | Precedent-only candidate. Useful for recall, noisier. |
-| `weak_noise` | neither | Defensive fallback. |
-
-## Step 7: Historical Strength Formula
-
-Every merged row gets a historical strength:
-
-```python
-historical_strength =
-    best_support_score
-    + 0.18 * weighted_direct_count
-    + 0.06 * weighted_implied_count
-    + label_source_adjustment
-```
-
-### What Each Term Means
-
-| Term | Meaning |
-| --- | --- |
-| `best_support_score` | Peak similarity from FAISS. This is the base historical relevance signal. |
-| `0.18 * weighted_direct_count` | Direct historical labels are strong evidence, but should not dominate semantic similarity. |
-| `0.06 * weighted_implied_count` | Implied labels help, but are weaker than direct labels. |
-| `label_source_adjustment` | Small boost when the historical labels came from Jira issue links. In current data this is normally `+0.06` for historical rows. |
-
-### Why Direct Is `0.18`
-
-Direct support means a historical ticket explicitly mapped to the value stream. It should move the candidate meaningfully upward.
-
-But it should not overpower FAISS similarity. If each direct weighted count added `1.0`, then one broad or mislabeled ticket could dominate the ranking. `0.18` is intentionally modest:
+The recommended MVP is therefore:
 
 ```text
-5 weighted direct support points = +0.90
-1 weighted direct support point  = +0.18
+Explainable retrieval + historical evidence + bounded LLM selection
 ```
 
-That makes repeated explicit evidence matter, while a single direct label only nudges the score.
+Training can be considered later after:
 
-### Why Implied Is `0.06`
+- labels are cleaner,
+- evaluation data is reviewed,
+- false positives and false negatives are understood,
+- enough high-quality examples exist.
 
-Implied support is useful but fuzzier. It comes from the ingestion-time direct/implied classifier when the supplied Jira value-stream label is related to the ticket but not the primary directly changed stream.
+---
 
-The formula makes direct support exactly 3x implied support:
+## 19. Risk Controls
+
+| Risk                                       | Control                                                                         |
+| ------------------------------------------ | ------------------------------------------------------------------------------- |
+| LLM invents labels                         | LLM can only select from retrieved candidates; sanitizer removes anything else. |
+| Historical leakage during testing          | Exclude the source ticket during evaluation.                                    |
+| Broad historical tickets dominate evidence | Split each ticket’s support weight across its labels.                           |
+| Label drift in Jira                        | Canonicalize to the approved taxonomy.                                          |
+| Historical-only false positives            | Use stricter gates and cap historical gap selections.                           |
+| Over-selection                             | Bound LLM max selections and dedupe final output.                               |
+| Under-selection                            | Protect confirmed and historical recall lanes before LLM review.                |
+
+---
+
+## 20. Recommended MVP Configuration
+
+```yaml
+rag_defaults:
+  fetch_count: 30
+  semantic_candidates_min: 12
+  semantic_candidates_max: 50
+  historical_ticket_hits_min: 12
+  historical_ticket_hits_max: 40
+  llm_candidate_window_min: 40
+  llm_candidate_window_max: 50
+  exclude_source_ticket_during_evaluation: true
+
+candidate_lanes:
+  confirmed_direct_share: 0.55
+  confirmed_direct_max: 32
+  historical_recall_share: 0.30
+  historical_recall_max: 18
+  semantic_direct_share: remaining
+
+llm_selection:
+  direct_pass_min_select: 4
+  direct_pass_max_select: 22
+  historical_gap_min_select: 0
+  historical_gap_max_select: 12
+
+finalizer:
+  confirmed_candidate_rescue_budget: 12
+  historical_gap_rescue_budget: 4
+  historical_llm_keep_confidence: 0.70
+```
+
+---
+
+## 21. Client-Friendly Summary
+
+This architecture is a controlled value-stream recommendation system.
+
+It works by:
+
+1. preparing trustworthy historical ticket summaries,
+2. searching the approved value-stream taxonomy,
+3. searching similar historical Jira tickets,
+4. merging both signals into candidate value streams,
+5. asking the LLM to select only from that candidate list,
+6. validating and explaining the final output.
+
+The main benefit is that the system combines automation with governance:
 
 ```text
-0.18 / 0.06 = 3
+It uses the LLM for reasoning,
+but uses retrieval, taxonomy, historical evidence, and sanitization for control.
 ```
 
-This encodes the current judgment:
-
-```text
-One direct support signal is worth about three implied support signals.
-```
-
-### Why Source Adjustment Is Small
-
-```python
-if "jira_issuelinks" in sources:
-    +0.06
-else:
-    0.00
-```
-
-This offset should break ties, not rewrite the ranking.
-
-`jira_issuelinks` is explicit business metadata from Jira relationships, so it gets a small boost. Since the current generated data is expected to use Jira issue links, this usually acts as a small historical-evidence confidence bump, not as a choice between multiple active data sources.
-
-The number is smaller than direct/implied support because source quality should influence confidence, not become the main evidence.
-
-### Example Historical Strength
-
-Assume:
-
-```text
-best_support_score = 0.690
-weighted_direct_count = 2.0
-weighted_implied_count = 1.5
-label_source_adjustment = +0.06
-```
-
-Then:
-
-```text
-historical_strength
-= 0.690 + 0.18*2.0 + 0.06*1.5 + 0.06
-= 0.690 + 0.360 + 0.090 + 0.060
-= 1.200
-```
-
-Interpretation: the historical lane sees this as much stronger than a one-off FAISS hit because there is repeated direct and implied support.
-
-## Step 8: Ranking Score Formula
-
-Merged candidates get a ranking score:
-
-```python
-if semantic and historical:
-    ranking_score = semantic_score + 0.25 * historical_strength
-elif semantic only:
-    ranking_score = semantic_score
-else:
-    ranking_score = 0.70 * historical_strength
-```
-
-### Why Confirmed Uses `semantic + 0.25 * historical`
-
-For confirmed candidates, semantic retrieval is still the primary signal. The current card should drive classification.
-
-Historical support is a confirmation boost. `0.25` means:
-
-```text
-Historical strength can move the row up, but it does not replace direct semantic fit.
-```
-
-Example:
-
-```text
-semantic_score = 1.45
-historical_strength = 1.20
-ranking_score = 1.45 + 0.25*1.20 = 1.75
-```
-
-The row becomes stronger than semantic-only candidates around `1.45`, because two independent signals agree.
-
-### Why Historical-Only Uses `0.70 * historical_strength`
-
-Historical-only candidates need to compete for recall, but they should not outrank strong semantic candidates too easily.
-
-`0.70` lets strong repeated precedent enter the LLM window, while keeping direct evidence above precedent-only evidence most of the time.
-
-Example:
-
-```text
-historical_strength = 1.20
-ranking_score = 0.70*1.20 = 0.84
-```
-
-That is enough to be considered in the historical lane, but not enough to dominate confirmed direct rows.
-
-## Step 9: Auto-Selection
-
-Some candidates skip the LLM when evidence is very strong.
-
-### Confirmed Direct Auto-Select
-
-```text
-from_semantic = true
-from_historical = true
-semantic_score >= 1.50
-best_support_score >= 0.70
-support_count >= 4
-```
-
-Why:
-
-- Semantic score is high.
-- Historical similarity is high.
-- Support appears at least 4 times.
-
-This is the safest auto-select path.
-
-### Historical-Only Auto-Select: Direct Consensus
-
-```text
-from_semantic = false
-direct_count >= 4
-support_count >= 6
-best_support_score >= 0.78
-avg_support_score >= 0.65
-weighted_support_count >= 2.0
-```
-
-Why so strict:
-
-- There is no semantic direct hit.
-- Historical-only rows can be noisy.
-- We require repeated direct evidence, high peak similarity, good average similarity, and concentrated support.
-
-### Historical-Only Auto-Select: Heavy Implied Consensus
-
-```text
-support_count >= 8
-best_support_score >= 0.75
-avg_support_score >= 0.65
-weighted_support_count >= 2.5
-```
-
-This catches repeated implied patterns, but only when the evidence is very dense.
-
-## Step 10: LLM Admission
-
-Rows that are not auto-selected can still go to the LLM.
-
-```mermaid
-flowchart TD
-    A[Merged row] --> B{Auto-selected?}
-    B -->|yes| C[Final selected]
-    B -->|no| D{Lane}
-    D -->|confirmed_direct| E[LLM pool]
-    D -->|semantic_direct| F{semantic_score >= 0.95}
-    F -->|yes| E
-    F -->|no| G[Dropped insufficient_support]
-    D -->|historical_recall| H{Historical support gates}
-    H -->|pass| E
-    H -->|fail| G
-```
-
-### Semantic Direct Gate
-
-```text
-semantic_score >= 0.95
-```
-
-This is intentionally permissive. Semantic-only rows are direct evidence from the current ticket, so they deserve LLM review if they are at least plausible.
-
-### Historical Recall Gates
-
-Historical-only rows pass if any pattern is true:
-
-```text
-direct_count >= 2 and best_support_score >= 0.55
-```
-
-or:
-
-```text
-support_count >= 3
-best_support_score >= 0.70
-avg_support_score >= 0.58
-```
-
-or:
-
-```text
-implied_count >= 5
-best_support_score >= 0.72
-avg_support_score >= 0.60
-```
-
-or leave-one-out moderate repeated support:
-
-```text
-support_count >= 5
-best_support_score >= 0.60
-avg_support_score >= 0.55
-(direct_count >= 1 or implied_count >= 5)
-```
-
-or broad repeated support:
-
-```text
-support_count >= 8
-best_support_score >= 0.60
-avg_support_score >= 0.52
-```
-
-or weighted evidence gate:
-
-```text
-support_count >= 2
-weighted_support_count >= max(1.0, support_count * 0.4)
-```
-
-or final low-score evidence gate:
-
-```text
-best_support_score >= 0.45
-weighted_support_count >= 0.5
-```
-
-Why multiple gates:
-
-- Some true positives are direct but few.
-- Some are implied but repeated.
-- Some lose their strongest hit when source-ticket exclusion is on.
-- Weighted support protects against broad tickets.
-
-## Step 11: LLM Candidate Lane Quotas
-
-The LLM window is bounded, usually 40 to 50 candidates. Within the cap, lanes are protected:
-
-```python
-confirmed = min(max(1, ceil(total * 0.55)), 32)
-historical = min(max(1, ceil(total * 0.30)), 18)
-semantic = remaining
-```
-
-For `total = 50`:
-
-```text
-confirmed_direct: 28
-historical_recall: 15
-semantic_direct: 7
-```
-
-### Why 55 Percent Confirmed
-
-Confirmed candidates are the safest: semantic and historical agree. The screenshots showed many misses where confirmed candidates were found but cut before the LLM. Giving this lane 55 percent protects those rows.
-
-### Why 30 Percent Historical
-
-Historical-only candidates are the recall engine. They catch downstream or precedent-supported streams that semantic retrieval missed. But they are noisier, so they get a meaningful but smaller protected slice.
-
-### Why Semantic Gets Remainder
-
-Semantic-only candidates are useful, but if a stream is semantic-only and not historically supported, it is either:
-
-- a direct current-card match with no historical precedent, or
-- a plausible but isolated match.
-
-The remainder keeps semantic-only candidates visible without letting them crowd out confirmed and historical recall lanes.
-
-### Overflow
-
-After protected slices are filled, leftover room is filled by priority:
-
-```python
-confirmed_direct weight = 3
-historical_recall weight = 2
-semantic_direct weight = 1
-```
-
-This preserves the same trust order.
-
-## Step 12: LLM Prompt Split
-
-The finalizer splits LLM candidates:
-
-```python
-if lane == "historical_recall" or historical-only:
-    historical_gap_candidates.append(row)
-else:
-    direct_candidates.append(row)
-```
-
-```mermaid
-flowchart LR
-    A[LLM candidates] --> B[Direct pass]
-    A --> C[Historical gap pass]
-    B --> D[confirmed_direct]
-    B --> E[semantic_direct]
-    C --> F[historical_recall]
-```
-
-Why split:
-
-- Direct candidates should be judged against the current idea card.
-- Historical-only candidates need precedent context and stricter handling.
-- The two prompts can run in parallel.
-
-## Step 13: Direct LLM Pass
-
-Direct pass settings:
-
-```text
-min_select = 4
-max_select = min(22, max(12, ceil(candidate_count * 0.65)))
-```
-
-### Why Minimum 4
-
-Most idea cards touch multiple value streams. A nonzero minimum nudges the model away from under-selecting when there are plausible direct candidates.
-
-### Why Maximum 22
-
-Some tickets have many labels, but the taxonomy has only about 50 total value streams. `22` gives broad tickets enough room without letting the LLM select nearly everything.
-
-### Why `0.65`
-
-The LLM should not select every candidate. It should select a majority only when many candidates are plausible. `65%` is recall-friendly but still leaves room to reject weak candidates.
-
-Example:
-
-| Direct Candidates | Formula | Max Select |
-| ---: | --- | ---: |
-| 8 | max(12, ceil(8*0.65)) | 12 |
-| 20 | ceil(20*0.65) | 13 |
-| 30 | ceil(30*0.65) | 20 |
-| 40 | min(22, ceil(40*0.65)) | 22 |
-
-## Step 14: Historical Gap LLM Pass
-
-Historical gap pass settings:
-
-```text
-min_select = 0
-max_select = 12
-```
-
-Why:
-
-- Historical-only candidates can be true misses, but they can also be analog noise.
-- `min_select = 0` allows the model to reject all historical-only rows.
-- `max_select = 12` caps the blast radius from precedent-only evidence.
-
-## Step 15: LLM Sanitization
-
-After each LLM pass, `sanitize_selected()` verifies that selected rows exist in the candidate list.
-
-It removes:
-
-- hallucinated value-stream names,
-- renamed candidates,
-- extra labels not in the prompt,
-- malformed rows.
-
-This is why the LLM cannot invent a new value stream. It can only choose from candidates produced by retrieval and merge.
-
-## Step 16: Finalizer
-
-The finalizer combines:
-
-```text
-auto-selected
-+ sanitized direct LLM selections
-+ sanitized historical gap LLM selections
-+ confirmed-merged rescue
-+ historical gap-fill rescue
-```
-
-Then it dedupes by lowercased `entity_name`.
-
-```mermaid
-flowchart TD
-    A[Auto-selected] --> D[Merge selected]
-    B[Direct LLM selections] --> D
-    C[Historical gap selections] --> E{Historical-only evidence check}
-    E -->|pass or confidence >= 0.70| D
-    E -->|fail| F[Dropped weak_historical_gap_fill_evidence]
-    D --> G[Confirmed merged rescue]
-    G --> H[Historical gap-fill rescue]
-    H --> I[Dedupe by value-stream name]
-```
-
-## Historical-Only Selection Filter
-
-Historical-only LLM selections are dropped if:
-
-```text
-candidate is historical_gap_fill
-and not _passes_gap_fill_evidence(candidate)
-and LLM confidence < 0.70
-```
-
-Why:
-
-- The historical gap prompt is useful for recall.
-- But historical-only selections are the easiest place to create false positives.
-- A confident LLM selection can override the evidence filter at `0.70`.
-
-Direct LLM selections are trusted after sanitizer validation. This is the current recall-first behavior because ground-truth labels can be incomplete.
-
-## Confirmed-Merged Rescue
-
-Confirmed merged rescue adds back strong `confirmed_direct` rows the LLM skipped.
-
-Budget:
-
-```text
-_CONFIRMED_MERGED_RESCUE_BUDGET = 12
-```
-
-Gate:
-
-```text
-weighted_support_count >= 0.75
-```
-
-and one of:
-
-```text
-support_count >= 5
-semantic_score >= 1.20
-best_support_score >= 0.60
-```
-
-or:
-
-```text
-support_count >= 5
-semantic_score >= 1.00
-```
-
-or:
-
-```text
-support_count >= 3
-semantic_score >= 1.35
-best_support_score >= 0.65
-```
-
-Why:
-
-- Confirmed rows are relatively trustworthy because semantic and historical signals agree.
-- The LLM can under-select when candidate lists are crowded.
-- Rescue protects recall without opening historical-only floodgates.
-
-## Historical Gap-Fill Rescue
-
-Historical gap-fill rescue adds back historical-only rows that evidence says are coherent even if the LLM skipped them.
-
-Budget:
-
-```text
-_HISTORICAL_GAP_FILL_BUDGET = 4
-```
-
-Why only 4:
-
-- Historical-only candidates are valuable for recall.
-- They are also the highest false-positive risk.
-- A small budget lets the pipeline recover strong misses without adding too many broad adjacent streams.
-
-Evidence patterns that pass include:
-
-```text
-single-ticket dense direct:
-ticket_count == 1
-direct_count >= 4
-support_count >= 4
-best_score >= 0.62
-avg_score >= 0.56
-weighted_support >= 0.75
-```
-
-```text
-moderate repeated direct:
-support_count >= 5
-direct_count >= 3
-best_score >= 0.62
-avg_score >= 0.56
-weighted_support >= 0.60
-```
-
-```text
-moderate repeated implied:
-support_count >= 8
-implied_count >= 5
-best_score >= 0.60
-avg_score >= 0.55
-weighted_support >= 0.60
-```
-
-```text
-strong multi-ticket:
-support_count >= 3
-ticket_count >= 2
-best_score >= 0.70
-avg_score >= 0.58
-weighted_support >= 0.75
-(direct_count >= 1 or implied_count >= 3)
-```
-
-```text
-lower multi-ticket repeated:
-support_count >= 5
-ticket_count >= 2
-best_score >= 0.64
-avg_score >= 0.56
-weighted_support >= 0.75
-(direct_count >= 1 or implied_count >= 3)
-```
-
-## Example Run
-
-Assume:
-
-```text
-Ticket: IDMT-19761
-Fetch count: 30
-Exclude source ticket: on
-```
-
-Limits:
-
-```text
-top_k = 30
-historical_max_ticket_hits = 30
-max_llm_candidates = min(max(30 + 15, 40), 50) = 45
-```
-
-### Input Idea
-
-The idea card describes a broad health/member/product initiative. Ground truth may contain:
-
-```text
-Establish Product Offering
-Configure, Price, and Quote
-Manage Leads and Opportunities
-Order to Cash for Group Coverage
-Onboard Partner
-Perform Engagement
-Resolve Request-Inquiry
-Manage Invoice and Payment Receipt
-Issue Payment
-Discover Business Insights
-Manage Member Care
-Manage Utilization Management Program
-```
-
-### Semantic Retrieval Finds
-
-| Rank | Value Stream | Semantic Score |
-| ---: | --- | ---: |
-| 1 | Establish Product Offering | 1.72 |
-| 2 | Perform Engagement | 1.46 |
-| 3 | Configure, Price, and Quote | 1.44 |
-| 4 | Discover Business Insights | 1.43 |
-| 5 | Manage Member Care | 1.25 |
-
-### Historical FAISS Finds Similar Tickets
-
-| Ticket | Similarity | Direct Labels | Implied Labels |
-| --- | ---: | --- | --- |
-| `IDMT-8199` | 0.696 | Resolve Request-Inquiry, Manage Member Care | Discover Business Insights |
-| `IDMT-31170` | 0.672 | Establish Provider Network | Issue Payment, Reconcile Account |
-| `IDMT-12167` | 0.636 | Establish Product Offering, Configure, Price, and Quote | Order to Cash for Group Coverage |
-
-### Historical Support Aggregates
-
-| Value Stream | Support | Direct | Implied | Best | Weighted |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Resolve Request-Inquiry | 14 | 5 | 9 | 0.696 | 1.8 |
-| Manage Member Care | 8 | 4 | 4 | 0.696 | 1.2 |
-| Issue Payment | 8 | 0 | 8 | 0.672 | 0.9 |
-| Order to Cash for Group Coverage | 5 | 2 | 3 | 0.636 | 0.8 |
-
-### Merge Creates Lanes
-
-| Value Stream | Semantic? | Historical? | Lane |
-| --- | --- | --- | --- |
-| Establish Product Offering | yes | yes | `confirmed_direct` |
-| Configure, Price, and Quote | yes | yes | `confirmed_direct` |
-| Discover Business Insights | yes | yes | `confirmed_direct` |
-| Manage Member Care | yes | yes | `confirmed_direct` |
-| Issue Payment | no or weak | yes | `historical_recall` |
-| Perform Engagement | yes | no | `semantic_direct` |
-
-### Candidate Window
-
-The merged list may contain 39 to 45 candidates. Lane quotas protect the important groups:
-
-```text
-confirmed_direct: about 25
-historical_recall: about 14
-semantic_direct: remaining
-```
-
-### LLM Split
-
-```text
-Direct LLM:
-  confirmed_direct + semantic_direct
-
-Historical gap LLM:
-  historical_recall
-```
-
-### Final Output
-
-Final selected streams can come from:
-
-| Stream | Possible Selection Source |
-| --- | --- |
-| Establish Product Offering | direct LLM or auto-select |
-| Configure, Price, and Quote | direct LLM |
-| Discover Business Insights | direct LLM or confirmed rescue |
-| Issue Payment | historical gap LLM or historical rescue |
-| Manage Member Care | direct LLM or confirmed rescue |
-| Resolve Request-Inquiry | historical gap LLM or rescue |
-
-## UI Tab Reading
-
-| Tab | Meaning |
-| --- | --- |
-| `Selection` | Final selected value streams after all selection and rescue. |
-| `Comparison` | Final selected streams compared with ground truth. |
-| `LLM Passes` | Direct and historical LLM outputs before final rescue. |
-| `VS Candidates` | Semantic retrieval candidates only. |
-| `Historic` | Historical value-stream support from FAISS hits. |
-| `FAISS Hits` | Raw historical ticket neighbors. |
-| `Merged` | Most important debug tab. Shows combined candidates, lanes, status, and drop reasons. |
-
-## Common Debug Patterns
-
-### `DROPPED BEFORE LLM / INSUFFICIENT SUPPORT`
-
-The candidate failed admission gates. Check:
-
-- `support_count`
-- `direct_count`
-- `implied_count`
-- `best_support_score`
-- `avg_support_score`
-- `weighted_support_count`
-
-### `DROPPED BEFORE LLM / LLM CANDIDATE CAP`
-
-The candidate was eligible but lost the bounded LLM window. This is usually a cap or lane quota issue.
-
-### `SENT TO LLM` But Missing From Selection
-
-The LLM did not select it, or historical-only evidence filtering dropped it. For confirmed rows, rescue may add it back if evidence passes.
-
-### Many False Positives
-
-Inspect whether they are:
-
-- `semantic_direct` selected by direct LLM,
-- `historical_recall` selected with high confidence,
-- confirmed rescue rows,
-- historical gap-fill rescue rows.
-
-The tuning knob depends on the source.
-
-## Batch Evaluation Notes
-
-The batch evaluator writes one headline precision/recall/F1 using pooled counts across evaluated tickets.
-
-By default it skips tickets with fewer than 2 ground-truth value streams:
-
-```text
---min-ground-truth-streams 2
-```
-
-Why:
-
-- The audit showed many tickets with 0 or 1 truth streams.
-- Single-label tickets distort precision when the model predicts plausible additional streams.
-- If truth labels are incomplete, a single-label ticket can make good recall behavior look bad.
-
-To include those tickets:
-
-```powershell
-py -3 scripts\evaluate_rag_batch.py --limit 100 --concurrency 4 --min-ground-truth-streams 1
-```
-
-Default eval:
-
-```powershell
-py -3 scripts\evaluate_rag_batch.py --limit 100 --concurrency 4
-```
-
-## Why The Math Is Heuristic
-
-The numeric weights are not learned model coefficients. They are practical heuristics chosen to encode business trust:
-
-1. Current-card semantic fit is the strongest direct signal.
-2. Historical explicit labels are stronger than historical implied labels.
-3. Repeated historical evidence matters more than one broad ticket.
-4. Cross-confirmed rows should be protected for recall.
-5. Historical-only rows should be allowed in, but with caps and evidence gates.
-6. Source quality should nudge scores, not dominate them.
-
-The constants are deliberately small where they are offsets:
-
-- `+0.06` source boost is a tie-breaker.
-- `0.18` direct support is meaningful but not dominant.
-- `0.06` implied support is useful but weak.
-- `0.25` historical boost on confirmed rows keeps semantic score primary.
-- `0.70` historical-only rank scale lets strong precedent compete without beating direct evidence too easily.
-
-Think of the formulas as ranking policy, not probability. They are meant to order candidates well enough that the LLM sees the right rows and the finalizer can recover strong misses.
-
-## Current Bias
-
-The current pipeline is recall-first.
-
-That means:
-
-- More candidates reach the LLM.
-- Direct LLM selections are trusted after sanitizer validation.
-- Confirmed merged rescue has a larger budget.
-- Historical-only rescue stays small because it is the noisiest lane.
-
-This matches the current testing reality: ground truth can be incomplete or imperfect, so missing plausible value streams is worse than carrying some extra false positives during analysis.
+That makes the recommendations easier to explain, evaluate, and tune with the client over time.

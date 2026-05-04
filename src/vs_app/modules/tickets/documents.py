@@ -21,7 +21,7 @@ class TicketSummaryDocument:
 
     value_stream_ids: list[str] = field(default_factory=list)
     value_stream_names: list[str] = field(default_factory=list)
-    label_source: str = "jira_issuelinks"
+    official_label_source: str = "none"
     direct_vs_names: list[str] = field(default_factory=list)
     implied_vs_names: list[str] = field(default_factory=list)
     value_streams: list[dict[str, str]] = field(default_factory=list)
@@ -43,14 +43,11 @@ class TicketSummaryDocument:
             "key_terms": self.key_terms,
             "value_stream_ids": self.value_stream_ids,
             "value_stream_names": self.value_stream_names,
-            "label_source": self.label_source,
+            "official_label_source": self.official_label_source,
             "direct_vs_names": self.direct_vs_names,
             "implied_vs_names": self.implied_vs_names,
             "value_streams": self.value_streams,
-            "official_label_count": self.official_label_count,
-            "supervision_quality": self.supervision_quality,
             "supervision_is_gold": self.supervision_is_gold,
-            "direct_implied_classification_status": self.direct_implied_classification_status,
             "summary_embedding": self.summary_embedding,
         }
 
@@ -66,7 +63,10 @@ class TicketSummaryDocument:
             systems_and_products=doc.get("systems_and_products", []),
             value_stream_ids=doc.get("value_stream_ids", []),
             value_stream_names=doc.get("value_stream_names", []),
-            label_source=doc.get("label_source", "jira_issuelinks"),
+            official_label_source=doc.get(
+                "official_label_source",
+                doc.get("label_source", "none"),
+            ),
             direct_vs_names=doc.get("direct_vs_names", []),
             implied_vs_names=doc.get("implied_vs_names", []),
             value_streams=doc.get("value_streams", []),

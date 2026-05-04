@@ -167,7 +167,9 @@ def format_historical_ticket_hits(ticket_hits: List[dict], *, limit: int = 10) -
             f"{idx}. {ticket_id}{f' - {title}' if title and title != ticket_id else ''}",
             f"   Similarity: {float(hit.get('best_score', 0.0) or 0.0):.4f}",
         ]
-        label_source = str(hit.get("label_source") or "").strip()
+        label_source = str(
+            hit.get("official_label_source") or hit.get("label_source") or ""
+        ).strip()
         if label_source:
             lines.append(f"   Label source: {label_source}")
         lines.append(f"   Direct value streams: {', '.join(direct_names[:10]) if direct_names else 'none listed'}")

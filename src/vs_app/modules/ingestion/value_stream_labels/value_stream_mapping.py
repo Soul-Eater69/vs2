@@ -281,6 +281,7 @@ def resolve_value_stream_mapping(
             "name": per_link_names[idx],
             "status": str(link.get("status") or ""),
             "summary_raw": str(link.get("summary_raw") or link.get("summary") or ""),
+            "source": label_source,
         }
         for idx, link in enumerate(vs_links)
     ]
@@ -290,6 +291,177 @@ def resolve_value_stream_mapping(
         "vs_ids": vs_ids,
         "vs_names": vs_names,
         "vs_statuses": vs_statuses,
+        "linked_value_streams": linked_value_streams,
+        "label_source": label_source,
+    }
+
+
+def resolve_implementation_theme_value_streams(
+    themes: list[dict],
+    llm_client: Any | None = None,
+) -> dict[str, Any]:
+    """Resolve approved value streams from implemented-by GROUP/THEME links."""
+    label_source = "jira_implemented_by_group_links"
+    theme_rows = _dedupe_rows(list(themes or []))
+    if not theme_rows:
+        return {
+            "vs_links": [],
+            "vs_ids": [],
+            "vs_names": [],
+            "vs_statuses": [],
+            "linked_value_streams": [],
+            "label_source": label_source,
+        }
+
+    verified_links: list[dict] = []
+    per_link_names: list[str] = []
+    unresolved_entries: list[dict[str, Any]] = []
+
+    for theme in theme_rows:
+        summary = str(theme.get("summary") or "")
+        raw_summary = str(theme.get("summary_raw") or summary)
+        cleaned = clean_value_stream_name(summary) or clean_value_stream_name(raw_summary) or summary or raw_summary
+        resolved = _resolve_approved_name(raw_summary, cleaned) or _resolve_approved_name(summary, cleaned)
+
+        if resolved:
+            verified_links.append(theme)
+            per_link_names.append(resolved)
+            continue
+
+        unresolved_entries.append(
+            {
+                "link": theme,
+                "raw_name": raw_summary,
+                "cleaned_name": cleaned,
+            }
+        )
+
+    llm_results = _verify_names_with_llm(
+        [
+            {
+                "raw_name": str(entry.get("raw_name") or ""),
+                "cleaned_name": str(entry.get("cleaned_name") or ""),
+            }
+            for entry in unresolved_entries
+        ],
+        llm_client=llm_client,
+    )
+    for entry in unresolved_entries:
+        resolved = llm_results.get(_mapping_cache_key(str(entry.get("raw_name") or "")))
+        if not resolved:
+            logger.warning(
+                "Dropped unresolved implementation theme value-stream name '%s'",
+                entry.get("raw_name") or entry.get("cleaned_name") or "",
+            )
+            continue
+
+        verified_links.append(entry["link"])
+        per_link_names.append(resolved)
+
+    vs_names = _dedupe_names(per_link_names)
+    vs_ids = [str(link.get("key") or "") for link in verified_links if str(link.get("key") or "")]
+    vs_statuses = [str(link.get("status") or "") for link in verified_links]
+    linked_value_streams = [
+        {
+            "id": str(link.get("key") or ""),
+            "name": per_link_names[idx],
+            "status": str(link.get("status") or ""),
+            "summary_raw": str(link.get("summary_raw") or link.get("summary") or ""),
+            "source": label_source,
+        }
+        for idx, link in enumerate(verified_links)
+    ]
+
+    return {
+        "vs_links": verified_links,
+        "vs_ids": vs_ids,
+        "vs_names": vs_names,
+        "vs_statuses": vs_statuses,
+        "linked_value_streams": linked_value_streams,
+        "label_source": label_source,
+    }
+
+
+def merge_value_stream_mappings(*mappings: dict[str, Any]) -> dict[str, Any]:
+    """Merge value-stream mapping payloads, preserving first name order."""
+    ordered_names: list[str] = []
+    rows_by_name: dict[str, dict[str, Any]] = {}
+    source_labels: list[str] = []
+
+    for mapping in mappings:
+        if not mapping:
+            continue
+        source = str(mapping.get("label_source") or "").strip()
+
+        linked_rows = list(mapping.get("linked_value_streams") or [])
+        names = list(mapping.get("vs_names") or [])
+        ids = list(mapping.get("vs_ids") or [])
+        statuses = list(mapping.get("vs_statuses") or [])
+        if not linked_rows and not names and not ids:
+            continue
+        if source and source not in source_labels:
+            source_labels.append(source)
+
+        if linked_rows:
+            candidate_rows = []
+            for idx, row in enumerate(linked_rows):
+                candidate = dict(row)
+                candidate.setdefault("name", names[idx] if idx < len(names) else "")
+                candidate.setdefault("id", ids[idx] if idx < len(ids) else "")
+                candidate.setdefault("status", statuses[idx] if idx < len(statuses) else "")
+                if source:
+                    candidate.setdefault("source", source)
+                candidate_rows.append(candidate)
+        else:
+            candidate_rows = [
+                {
+                    "id": ids[idx] if idx < len(ids) else "",
+                    "name": name,
+                    "status": statuses[idx] if idx < len(statuses) else "",
+                    "summary_raw": "",
+                    "source": source,
+                }
+                for idx, name in enumerate(names)
+            ]
+
+        for row in candidate_rows:
+            name = str(row.get("name") or "").strip()
+            if not name:
+                continue
+            key = _norm_vs(name)
+            if not key:
+                continue
+            if key not in rows_by_name:
+                ordered_names.append(name)
+                rows_by_name[key] = row
+                continue
+
+            existing = rows_by_name[key]
+            if not str(existing.get("id") or "").strip() and str(row.get("id") or "").strip():
+                rows_by_name[key] = row
+            elif str(row.get("source") or "").strip():
+                existing_sources = [
+                    part.strip()
+                    for part in str(existing.get("source") or "").split("+")
+                    if part.strip()
+                ]
+                new_source = str(row.get("source") or "").strip()
+                if new_source not in existing_sources:
+                    existing_sources.append(new_source)
+                    existing["source"] = "+".join(existing_sources)
+
+    linked_value_streams = [rows_by_name[_norm_vs(name)] for name in ordered_names]
+    label_source = "+".join(source_labels) if source_labels else "none"
+
+    return {
+        "vs_links": linked_value_streams,
+        "vs_ids": [
+            str(row.get("id") or "")
+            for row in linked_value_streams
+            if str(row.get("id") or "")
+        ],
+        "vs_names": [str(row.get("name") or "") for row in linked_value_streams],
+        "vs_statuses": [str(row.get("status") or "") for row in linked_value_streams],
         "linked_value_streams": linked_value_streams,
         "label_source": label_source,
     }

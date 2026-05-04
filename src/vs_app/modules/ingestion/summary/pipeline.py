@@ -9,7 +9,6 @@ from vs_app.integrations.embeddings.client import embed_batch
 from vs_app.modules.tickets.documents import TicketSummaryDocument
 from vs_app.integrations.jira.fetch_compat import get_ticket_data_compat
 
-from .heuristic_summary import build_heuristic_summary
 from .llm_summary_extractor import classify_ticket_value_streams, summarize_ticket
 from .mapper import format_structured_summary_text
 from .text_consolidator import consolidate_ticket_text
@@ -60,24 +59,33 @@ async def ingest_ticket_summary_payload(
     )
     logger.info("Consolidated %d chars for %s", len(consolidated_text), ticket_key)
 
-    if llm_client is not None and not getattr(cfg, "skip_llm_summary", False):
-        doc = summarize_ticket(ticket_key, consolidated_text, llm_client, cfg)
-    else:
-        doc = build_heuristic_summary(ticket_key, ticket_data, consolidated_text)
+    if llm_client is None:
+        raise RuntimeError(
+            "LLM client is required for summary ingestion; refusing to index "
+            f"weak fallback summary for {ticket_key}"
+        )
+
+    if getattr(cfg, "skip_llm_summary", False):
+        raise RuntimeError(
+            f"skip_llm_summary=True is not allowed for historical RAG indexing: {ticket_key}"
+        )
+
+    doc = summarize_ticket(ticket_key, consolidated_text, llm_client, cfg)
 
     doc.value_stream_ids = list(ticket_data.get("value_stream_ids") or [])
     doc.value_stream_names = list(ticket_data.get("value_stream_names") or [])
-    doc.label_source = str(
-        ticket_data.get("value_stream_label_source")
+    doc.official_label_source = str(
+        ticket_data.get("official_label_source")
+        or ticket_data.get("value_stream_label_source")
         or ticket_data.get("label_source")
-        or "jira_issuelinks"
+        or "none"
     )
     doc.value_streams = classify_ticket_value_streams(
         ticket_id=ticket_key,
         consolidated_text=consolidated_text,
         value_stream_ids=doc.value_stream_ids,
         value_stream_names=doc.value_stream_names,
-        label_source=doc.label_source,
+        label_source=doc.official_label_source,
         llm_client=llm_client,
         cfg=cfg,
     )
@@ -91,18 +99,7 @@ async def ingest_ticket_summary_payload(
         for row in doc.value_streams
         if row.get("inference_type") == "implied" and row.get("vs_name")
     ]
-    doc.official_label_count = len(doc.value_stream_names)
-    if not doc.value_stream_names:
-        doc.supervision_quality = "missing"
-    elif len(doc.value_stream_names) == 1:
-        doc.supervision_quality = "sparse_single_label"
-    else:
-        doc.supervision_quality = "multi_label"
     doc.supervision_is_gold = False
-    if doc.value_stream_names and not doc.value_streams:
-        doc.direct_implied_classification_status = "classification_missing"
-    else:
-        doc.direct_implied_classification_status = "ok"
 
     if embedding_client is not None:
         doc.summary_embedding = _embed(
